@@ -26,19 +26,27 @@ import (
 
 // Windows API константы
 const (
-	GWL_EXSTYLE    = ^uintptr(0) - 19 // -20
-	WS_EX_LAYERED  = 0x00080000
-	WS_EX_TOPMOST  = 0x00000008
-	LWA_ALPHA      = 0x00000002
-	HWND_TOPMOST   = ^uintptr(0)
-	SWP_NOMOVE     = 0x0002
-	SWP_NOSIZE     = 0x0001
-	SWP_SHOWWINDOW = 0x0040
+	GWL_EXSTYLE       = ^uintptr(0) - 19 // -20
+	WS_EX_LAYERED     = 0x00080000
+	WS_EX_TOPMOST     = 0x00000008
+	WS_EX_TRANSPARENT = 0x00000020 // Окно прозрачно для кликов
+	LWA_ALPHA         = 0x00000002
+	HWND_TOPMOST      = ^uintptr(0)
+	SWP_NOMOVE        = 0x0002
+	SWP_NOSIZE        = 0x0001
+	SWP_SHOWWINDOW    = 0x0040
 
 	// Константы для захвата экрана
 	SRCCOPY        = 0x00CC0020
 	CAPTUREBLT     = 0x40000000
 	DIB_RGB_COLORS = 0
+
+	// Константы для горячих клавиш
+	MOD_ALT     = 0x0001
+	MOD_CONTROL = 0x0002
+	MOD_SHIFT   = 0x0004
+	VK_F12      = 0x7B
+	WM_HOTKEY   = 0x0312
 )
 
 // Windows API функции
@@ -52,6 +60,11 @@ var (
 	procGetWindowRect              = user32.NewProc("GetWindowRect")
 	procGetDC                      = user32.NewProc("GetDC")
 	procReleaseDC                  = user32.NewProc("ReleaseDC")
+	procRegisterHotKey             = user32.NewProc("RegisterHotKey")
+	procUnregisterHotKey           = user32.NewProc("UnregisterHotKey")
+	procGetMessage                 = user32.NewProc("GetMessageW")
+	procTranslateMessage           = user32.NewProc("TranslateMessage")
+	procDispatchMessage            = user32.NewProc("DispatchMessageW")
 
 	// GDI32 функции для захвата экрана
 	gdi32                      = syscall.NewLazyDLL("gdi32.dll")
@@ -93,7 +106,9 @@ type TransparentWindow struct {
 	height   int32
 
 	// Настройки
-	transparency uint8 // 0-255
+	transparency     uint8 // 0-255
+	clickThrough     bool  // Прозрачность для кликов
+	hotKeyRegistered bool  // Зарегистрирована ли горячая клавиша
 
 	// Состояние перетаскивания
 	isDragging   bool
@@ -167,6 +182,9 @@ func (m *MouseEventHandler) MouseDown(event *desktop.MouseEvent) {
 		} else {
 			log.Println("✅ Изображение захвачено и сохранено!")
 		}
+	} else if event.Button == desktop.MouseButtonTertiary {
+		log.Println("🔄 Средний клик - переключаем режим click-through")
+		m.window.ToggleClickThrough()
 	}
 }
 
@@ -243,7 +261,7 @@ func (tw *TransparentWindow) setupContent() {
 	border.StrokeWidth = 1
 
 	// Текст с инструкциями
-	label := widget.NewLabel("🪟 Прозрачное окно с захватом экрана\n\n🖱️ Левая кнопка: перетащить окно\n📸 Правая кнопка: захватить экран\n❌ Закрыть окно для выхода")
+	label := widget.NewLabel("🪟 Прозрачное окно с захватом экрана\n\n🖱️ Левая кнопка: перетащить окно\n📸 Правая кнопка: захватить экран\n🔄 Средняя кнопка: переключить click-through\n⌨️ Ctrl+Alt+F12: вернуться к управлению\n❌ Закрыть окно для выхода")
 	label.Alignment = fyne.TextAlignCenter
 
 	textBg := canvas.NewRectangle(color.RGBA{R: 30, G: 30, B: 30, A: 40})
@@ -286,7 +304,7 @@ func (tw *TransparentWindow) setupTransparency() {
 
 	// Настройки стиля
 	exStyle, _, _ := procGetWindowLongPtr.Call(hwnd, GWL_EXSTYLE)
-	newStyle := exStyle | WS_EX_LAYERED | WS_EX_TOPMOST
+	newStyle := exStyle | WS_EX_LAYERED | WS_EX_TOPMOST // Убираем WS_EX_TRANSPARENT по умолчанию
 	procSetWindowLongPtr.Call(hwnd, GWL_EXSTYLE, newStyle)
 
 	// Устанавливаем прозрачность
@@ -310,6 +328,111 @@ func (tw *TransparentWindow) setupTransparency() {
 	)
 
 	log.Println("🔝 Окно поверх всех")
+}
+
+// ToggleClickThrough переключает режим прозрачности для кликов
+func (tw *TransparentWindow) ToggleClickThrough() {
+	if tw.hwnd == 0 {
+		log.Println("❌ Окно не инициализировано")
+		return
+	}
+
+	tw.clickThrough = !tw.clickThrough
+
+	// Получаем текущий стиль
+	exStyle, _, _ := procGetWindowLongPtr.Call(tw.hwnd, GWL_EXSTYLE)
+
+	var newStyle uintptr
+	if tw.clickThrough {
+		// Включаем прозрачность для кликов
+		newStyle = exStyle | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TRANSPARENT
+		log.Println("🔓 Режим click-through ВКЛЮЧЕН - клики проходят сквозь окно")
+		log.Println("⌨️  Нажмите Ctrl+Alt+F12 чтобы вернуться к управлению окном")
+
+		// Регистрируем горячую клавишу Ctrl+Alt+F12
+		if !tw.hotKeyRegistered {
+			hotKeyID := uintptr(9999) // Уникальный ID
+			ret, _, _ := procRegisterHotKey.Call(tw.hwnd, hotKeyID, MOD_CONTROL|MOD_ALT, VK_F12)
+			if ret != 0 {
+				tw.hotKeyRegistered = true
+				log.Println("✅ Горячая клавиша Ctrl+Alt+F12 зарегистрирована")
+				go tw.listenForHotKey(hotKeyID)
+			} else {
+				log.Println("❌ Не удалось зарегистрировать горячую клавишу")
+			}
+		}
+	} else {
+		// Отключаем прозрачность для кликов
+		newStyle = (exStyle | WS_EX_LAYERED | WS_EX_TOPMOST) &^ WS_EX_TRANSPARENT
+		log.Println("🔒 Режим click-through ОТКЛЮЧЕН - можно взаимодействовать с окном")
+
+		// Отменяем регистрацию горячей клавиши
+		if tw.hotKeyRegistered {
+			procUnregisterHotKey.Call(tw.hwnd, uintptr(9999)) // Тот же ID
+			tw.hotKeyRegistered = false
+			log.Println("✅ Горячая клавиша отменена")
+		}
+	}
+
+	// Применяем новый стиль
+	procSetWindowLongPtr.Call(tw.hwnd, GWL_EXSTYLE, newStyle)
+
+	// Обновляем прозрачность
+	procSetLayeredWindowAttributes.Call(
+		tw.hwnd,
+		0,
+		uintptr(tw.transparency),
+		LWA_ALPHA,
+	)
+}
+
+// listenForHotKey прослушивает горячие клавиши в отдельной горутине
+func (tw *TransparentWindow) listenForHotKey(hotKeyID uintptr) {
+	log.Println("🎧 Запущено прослушивание горячих клавиш...")
+
+	// Структура MSG для Windows сообщений
+	type MSG struct {
+		Hwnd    uintptr
+		Message uint32
+		WParam  uintptr
+		LParam  uintptr
+		Time    uint32
+		Pt      [2]int32
+	}
+
+	var msg MSG
+
+	for tw.hotKeyRegistered {
+		// Получаем сообщение
+		ret, _, _ := procGetMessage.Call(
+			uintptr(unsafe.Pointer(&msg)),
+			0, // Любое окно
+			0, // Минимальный тип сообщения
+			0, // Максимальный тип сообщения
+		)
+
+		if ret == 0 { // WM_QUIT
+			break
+		}
+
+		if ret == ^uintptr(0) { // Ошибка
+			log.Println("❌ Ошибка получения сообщения")
+			break
+		}
+
+		// Проверяем, это ли наше сообщение о горячей клавише
+		if msg.Message == WM_HOTKEY && msg.WParam == hotKeyID {
+			log.Println("🔥 Получена горячая клавиша Ctrl+Alt+F12!")
+			tw.ToggleClickThrough() // Переключаем обратно
+			break
+		}
+
+		// Обрабатываем сообщение
+		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+		procDispatchMessage.Call(uintptr(unsafe.Pointer(&msg)))
+	}
+
+	log.Println("🎧 Прослушивание горячих клавиш завершено")
 }
 
 // RunApp запускает приложение
@@ -626,6 +749,8 @@ func main() {
 	log.Println("🖱️ Управление:")
 	log.Println("   ✋ Зажмите левую кнопку мыши и перетащите окно")
 	log.Println("   📸 Правый клик для захвата области экрана под окном")
+	log.Println("   🔄 Средний клик (колесико) для переключения click-through режима")
+	log.Println("   ⌨️  Ctrl+Alt+F12 для возврата к управлению окном (в click-through режиме)")
 	log.Println("   💾 Скриншоты сохраняются в папку ./screenshots/")
 	log.Println("   ❌ Закройте окно для выхода")
 	log.Println("")
