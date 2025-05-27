@@ -47,6 +47,14 @@ const (
 	MOD_SHIFT   = 0x0004
 	VK_F12      = 0x7B
 	WM_HOTKEY   = 0x0312
+
+	// Виртуальные коды клавиш для GetAsyncKeyState
+	VK_CONTROL  = 0x11
+	VK_MENU     = 0x12 // Alt
+	VK_LCONTROL = 0xA2
+	VK_RCONTROL = 0xA3
+	VK_LMENU    = 0xA4 // Left Alt
+	VK_RMENU    = 0xA5 // Right Alt
 )
 
 // Windows API функции
@@ -65,6 +73,7 @@ var (
 	procGetMessage                 = user32.NewProc("GetMessageW")
 	procTranslateMessage           = user32.NewProc("TranslateMessage")
 	procDispatchMessage            = user32.NewProc("DispatchMessageW")
+	procGetAsyncKeyState           = user32.NewProc("GetAsyncKeyState")
 
 	// GDI32 функции для захвата экрана
 	gdi32                      = syscall.NewLazyDLL("gdi32.dll")
@@ -211,7 +220,7 @@ func (m *MouseEventHandler) MouseMoved(event *desktop.MouseEvent) {
 		if m.window.hwnd != 0 {
 			result, _, _ := procSetWindowPos.Call(
 				m.window.hwnd,
-				0,
+				0,asd
 				uintptr(newX),
 				uintptr(newY),
 				0, 0,
@@ -349,29 +358,18 @@ func (tw *TransparentWindow) ToggleClickThrough() {
 		log.Println("🔓 Режим click-through ВКЛЮЧЕН - клики проходят сквозь окно")
 		log.Println("⌨️  Нажмите Ctrl+Alt+F12 чтобы вернуться к управлению окном")
 
-		// Регистрируем горячую клавишу Ctrl+Alt+F12
+		// Запускаем простой мониторинг клавиш
 		if !tw.hotKeyRegistered {
-			hotKeyID := uintptr(9999) // Уникальный ID
-			ret, _, _ := procRegisterHotKey.Call(tw.hwnd, hotKeyID, MOD_CONTROL|MOD_ALT, VK_F12)
-			if ret != 0 {
-				tw.hotKeyRegistered = true
-				log.Println("✅ Горячая клавиша Ctrl+Alt+F12 зарегистрирована")
-				go tw.listenForHotKey(hotKeyID)
-			} else {
-				log.Println("❌ Не удалось зарегистрировать горячую клавишу")
-			}
+			tw.hotKeyRegistered = true
+			go tw.monitorHotKeys()
 		}
 	} else {
 		// Отключаем прозрачность для кликов
 		newStyle = (exStyle | WS_EX_LAYERED | WS_EX_TOPMOST) &^ WS_EX_TRANSPARENT
 		log.Println("🔒 Режим click-through ОТКЛЮЧЕН - можно взаимодействовать с окном")
 
-		// Отменяем регистрацию горячей клавиши
-		if tw.hotKeyRegistered {
-			procUnregisterHotKey.Call(tw.hwnd, uintptr(9999)) // Тот же ID
-			tw.hotKeyRegistered = false
-			log.Println("✅ Горячая клавиша отменена")
-		}
+		// Останавливаем мониторинг клавиш
+		tw.hotKeyRegistered = false
 	}
 
 	// Применяем новый стиль
@@ -386,50 +384,62 @@ func (tw *TransparentWindow) ToggleClickThrough() {
 	)
 }
 
-// listenForHotKey прослушивает горячие клавиши в отдельной горутине
-func (tw *TransparentWindow) listenForHotKey(hotKeyID uintptr) {
-	log.Println("🎧 Запущено прослушивание горячих клавиш...")
-
-	// Структура MSG для Windows сообщений
-	type MSG struct {
-		Hwnd    uintptr
-		Message uint32
-		WParam  uintptr
-		LParam  uintptr
-		Time    uint32
-		Pt      [2]int32
-	}
-
-	var msg MSG
+// monitorHotKeys прослушивает горячие клавиши в отдельной горутине
+func (tw *TransparentWindow) monitorHotKeys() {
+	log.Println("🎧 Запущено прослушивание горячих клавиш Ctrl+Alt+F12...")
 
 	for tw.hotKeyRegistered {
-		// Получаем сообщение
-		ret, _, _ := procGetMessage.Call(
-			uintptr(unsafe.Pointer(&msg)),
-			0, // Любое окно
-			0, // Минимальный тип сообщения
-			0, // Максимальный тип сообщения
-		)
+		// Проверяем состояние клавиш каждые 100ms
+		time.Sleep(100 * time.Millisecond)
 
-		if ret == 0 { // WM_QUIT
-			break
+		// Проверяем Ctrl (любой)
+		ctrlPressed := false
+		if state, _, _ := procGetAsyncKeyState.Call(VK_CONTROL); state&0x8000 != 0 {
+			ctrlPressed = true
+		}
+		if state, _, _ := procGetAsyncKeyState.Call(VK_LCONTROL); state&0x8000 != 0 {
+			ctrlPressed = true
+		}
+		if state, _, _ := procGetAsyncKeyState.Call(VK_RCONTROL); state&0x8000 != 0 {
+			ctrlPressed = true
 		}
 
-		if ret == ^uintptr(0) { // Ошибка
-			log.Println("❌ Ошибка получения сообщения")
-			break
+		// Проверяем Alt (любой)
+		altPressed := false
+		if state, _, _ := procGetAsyncKeyState.Call(VK_MENU); state&0x8000 != 0 {
+			altPressed = true
+		}
+		if state, _, _ := procGetAsyncKeyState.Call(VK_LMENU); state&0x8000 != 0 {
+			altPressed = true
+		}
+		if state, _, _ := procGetAsyncKeyState.Call(VK_RMENU); state&0x8000 != 0 {
+			altPressed = true
 		}
 
-		// Проверяем, это ли наше сообщение о горячей клавише
-		if msg.Message == WM_HOTKEY && msg.WParam == hotKeyID {
-			log.Println("🔥 Получена горячая клавиша Ctrl+Alt+F12!")
+		// Проверяем F12
+		f12Pressed := false
+		if state, _, _ := procGetAsyncKeyState.Call(VK_F12); state&0x8000 != 0 {
+			f12Pressed = true
+		}
+
+		// Если все три клавиши нажаты
+		if ctrlPressed && altPressed && f12Pressed {
+			log.Println("🔥 Обнаружена комбинация Ctrl+Alt+F12!")
 			tw.ToggleClickThrough() // Переключаем обратно
+
+			// Ждем пока клавиши отпустят, чтобы избежать повторных срабатываний
+			for {
+				time.Sleep(50 * time.Millisecond)
+				ctrl, _, _ := procGetAsyncKeyState.Call(VK_CONTROL)
+				alt, _, _ := procGetAsyncKeyState.Call(VK_MENU)
+				f12, _, _ := procGetAsyncKeyState.Call(VK_F12)
+
+				if ctrl&0x8000 == 0 && alt&0x8000 == 0 && f12&0x8000 == 0 {
+					break // Все клавиши отпущены
+				}
+			}
 			break
 		}
-
-		// Обрабатываем сообщение
-		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
-		procDispatchMessage.Call(uintptr(unsafe.Pointer(&msg)))
 	}
 
 	log.Println("🎧 Прослушивание горячих клавиш завершено")
