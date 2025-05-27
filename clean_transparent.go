@@ -9,6 +9,7 @@ import (
 	"image/png"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"syscall"
@@ -210,9 +211,9 @@ func (m *MouseEventHandler) MouseMoved(event *desktop.MouseEvent) {
 // NewTransparentWindow создает новое прозрачное окно
 func NewTransparentWindow() *TransparentWindow {
 	tw := &TransparentWindow{
-		transparency: 80, // полупрозрачное
-		width:        300,
-		height:       200,
+		transparency: 80,  // полупрозрачное
+		width:        600, // Увеличиваем ширину
+		height:       400, // Увеличиваем высоту
 		currentX:     100,
 		currentY:     100,
 	}
@@ -344,164 +345,117 @@ func (tw *TransparentWindow) CaptureScreenArea() (image.Image, error) {
 
 	log.Printf("📱 Захватываем область: x=%d, y=%d, width=%d, height=%d", x, y, width, height)
 
-	// Сначала пробуем основной метод
-	var lastErr error
-	for attempt := 1; attempt <= 2; attempt++ {
-		if attempt > 1 {
-			log.Printf("🔄 Попытка %d/2 основного захвата экрана", attempt)
-			time.Sleep(100 * time.Millisecond)
-		}
-
-		img, err := tw.captureScreenAreaInternal(x, y, width, height)
-		if err == nil {
-			tw.lastCapturedImage = img
-			log.Println("✅ Область экрана успешно захвачена основным методом")
-			return img, nil
-		}
-
-		lastErr = err
-		log.Printf("⚠️ Попытка %d основного метода неудачна: %v", attempt, err)
+	// Используем простой и надежный метод захвата всего экрана
+	img, err := tw.captureFullScreen()
+	if err != nil {
+		return nil, fmt.Errorf("не удалось захватить экран: %v", err)
 	}
 
-	// Если основной метод не сработал, пробуем альтернативный
-	log.Println("🔄 Пробуем альтернативный метод захвата...")
-	img, err := tw.captureScreenSimple(x, y, width, height)
-	if err == nil {
-		tw.lastCapturedImage = img
-		log.Println("✅ Альтернативный метод захвата сработал")
-		return img, nil
-	}
+	// Обрезаем нужную область из полного скриншота
+	croppedImg := tw.cropImage(img, int(x), int(y), int(width), int(height))
 
-	// Если и альтернативный метод не сработал
-	return nil, fmt.Errorf("не удалось захватить экран основным методом (%v) и альтернативным (%v)", lastErr, err)
+	tw.lastCapturedImage = croppedImg
+	log.Printf("✅ Область экрана успешно захвачена и обрезана: %dx%d", width, height)
+	return croppedImg, nil
 }
 
-// captureScreenAreaInternal - внутренняя функция захвата с улучшенным управлением ресурсами
-func (tw *TransparentWindow) captureScreenAreaInternal(x, y, width, height int32) (image.Image, error) {
-	log.Printf("🔧 Начинаем захват: x=%d, y=%d, w=%d, h=%d", x, y, width, height)
+// captureFullScreen захватывает весь экран простым и надежным способом
+func (tw *TransparentWindow) captureFullScreen() (image.Image, error) {
+	log.Printf("🔧 Захватываем весь экран через PowerShell")
 
-	// Получаем контекст экрана
-	hdcScreen, _, _ := procGetDC.Call(0)
-	if hdcScreen == 0 {
-		return nil, fmt.Errorf("не удалось получить контекст экрана")
-	}
-	defer procReleaseDC.Call(0, hdcScreen)
-	log.Printf("✅ Получен контекст экрана: %v", hdcScreen)
+	// Создаем временный файл для скриншота
+	tempDir := os.TempDir()
+	tempFile := filepath.Join(tempDir, fmt.Sprintf("screenshot_%d.png", time.Now().UnixNano()))
 
-	// Создаем совместимый контекст устройства
-	hdcMem, _, _ := procCreateCompatibleDC.Call(hdcScreen)
-	if hdcMem == 0 {
-		return nil, fmt.Errorf("не удалось создать совместимый контекст")
-	}
-	defer procDeleteDC.Call(hdcMem)
-	log.Printf("✅ Создан совместимый контекст: %v", hdcMem)
+	// PowerShell команда для захвата экрана
+	psScript := fmt.Sprintf(`
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+$graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+$graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+$bitmap.Save('%s', [System.Drawing.Imaging.ImageFormat]::Png)
+$graphics.Dispose()
+$bitmap.Dispose()
+`, tempFile)
 
-	// Создаем совместимый битмап
-	hBitmap, _, _ := procCreateCompatibleBitmap.Call(hdcScreen, uintptr(width), uintptr(height))
-	if hBitmap == 0 {
-		return nil, fmt.Errorf("не удалось создать битмап")
-	}
-	defer procDeleteObject.Call(hBitmap)
-	log.Printf("✅ Создан битмап: %v размером %dx%d", hBitmap, width, height)
-
-	// Выбираем битмап в контекст памяти
-	oldBitmap, _, _ := procSelectObject.Call(hdcMem, hBitmap)
-	defer func() {
-		if oldBitmap != 0 {
-			procSelectObject.Call(hdcMem, oldBitmap)
-		}
-	}()
-	log.Printf("✅ Битмап выбран в контекст, старый объект: %v", oldBitmap)
-
-	// Копируем область экрана в битмап
-	ret, _, _ := procBitBlt.Call(
-		hdcMem,
-		0, 0,
-		uintptr(width), uintptr(height),
-		hdcScreen,
-		uintptr(x), uintptr(y),
-		SRCCOPY,
-	)
-
-	if ret == 0 {
-		return nil, fmt.Errorf("BitBlt не удался")
-	}
-	log.Printf("✅ BitBlt выполнен успешно: %v", ret)
-
-	// Небольшая задержка для завершения операции
-	time.Sleep(50 * time.Millisecond)
-
-	// Конвертируем битмап в Go image
-	img, err := tw.bitmapToImage(hBitmap, int(width), int(height))
+	// Выполняем PowerShell команду
+	cmd := exec.Command("powershell", "-Command", psScript)
+	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("не удалось конвертировать битмап: %v", err)
+		return nil, fmt.Errorf("не удалось выполнить PowerShell команду: %v, output: %s", err, string(output))
 	}
 
+	// Проверяем что файл создался
+	if _, err := os.Stat(tempFile); os.IsNotExist(err) {
+		return nil, fmt.Errorf("файл скриншота не был создан: %s", tempFile)
+	}
+
+	// Читаем изображение из файла
+	file, err := os.Open(tempFile)
+	if err != nil {
+		return nil, fmt.Errorf("не удалось открыть файл скриншота: %v", err)
+	}
+	defer file.Close()
+	defer os.Remove(tempFile) // Удаляем временный файл
+
+	img, err := png.Decode(file)
+	if err != nil {
+		return nil, fmt.Errorf("не удалось декодировать PNG: %v", err)
+	}
+
+	log.Printf("✅ Полный экран захвачен через PowerShell: %dx%d", img.Bounds().Dx(), img.Bounds().Dy())
 	return img, nil
 }
 
-// captureScreenSimple - упрощенная альтернативная функция захвата экрана
-func (tw *TransparentWindow) captureScreenSimple(x, y, width, height int32) (image.Image, error) {
-	log.Printf("🔧 Альтернативный захват: x=%d, y=%d, w=%d, h=%d", x, y, width, height)
+// cropImage обрезает изображение до указанной области
+func (tw *TransparentWindow) cropImage(src image.Image, x, y, width, height int) image.Image {
+	log.Printf("✂️ Обрезаем изображение: x=%d, y=%d, w=%d, h=%d", x, y, width, height)
 
-	// Получаем контекст экрана
-	hdcScreen, _, _ := procGetDC.Call(0)
-	if hdcScreen == 0 {
-		return nil, fmt.Errorf("не удалось получить DC экрана")
+	bounds := src.Bounds()
+	srcWidth := bounds.Dx()
+	srcHeight := bounds.Dy()
+
+	// Проверяем границы
+	if x < 0 {
+		x = 0
 	}
-	defer procReleaseDC.Call(0, hdcScreen)
-
-	// Добавляем функцию GetPixel из GDI32
-	procGetPixel := gdi32.NewProc("GetPixel")
-
-	// Создаем изображение
-	img := image.NewRGBA(image.Rect(0, 0, int(width), int(height)))
-
-	// Уменьшаем частоту сэмплирования для больших изображений (каждый 4-й пиксель)
-	step := 1
-	if width > 800 || height > 600 {
-		step = 4
-		log.Printf("🔧 Используем сэмплирование каждый %d-й пиксель для ускорения", step)
+	if y < 0 {
+		y = 0
+	}
+	if x+width > srcWidth {
+		width = srcWidth - x
+	}
+	if y+height > srcHeight {
+		height = srcHeight - y
 	}
 
-	pixelsProcessed := 0
-	for py := int32(0); py < height; py += int32(step) {
-		for px := int32(0); px < width; px += int32(step) {
-			// Получаем цвет пикселя с экрана
-			colorRef, _, _ := procGetPixel.Call(hdcScreen, uintptr(x+px), uintptr(y+py))
+	// Создаем новое изображение
+	dst := image.NewRGBA(image.Rect(0, 0, width, height))
 
-			// Извлекаем RGB компоненты из COLORREF (формат 0x00BBGGRR)
-			r := uint8(colorRef & 0xFF)
-			g := uint8((colorRef >> 8) & 0xFF)
-			b := uint8((colorRef >> 16) & 0xFF)
-
-			// Заполняем область пикселей (если используется сэмплирование)
-			for dy := int32(0); dy < int32(step) && py+dy < height; dy++ {
-				for dx := int32(0); dx < int32(step) && px+dx < width; dx++ {
-					img.Set(int(px+dx), int(py+dy), color.RGBA{R: r, G: g, B: b, A: 255})
-					pixelsProcessed++
-				}
+	// Копируем пиксели
+	for dy := 0; dy < height; dy++ {
+		for dx := 0; dx < width; dx++ {
+			srcX := x + dx
+			srcY := y + dy
+			if srcX < srcWidth && srcY < srcHeight {
+				dst.Set(dx, dy, src.At(srcX, srcY))
 			}
 		}
-
-		// Прогресс для больших изображений
-		if py%100 == 0 && py > 0 {
-			progress := float64(py) / float64(height) * 100
-			log.Printf("🔄 Прогресс альтернативного захвата: %.1f%%", progress)
-		}
 	}
 
-	log.Printf("✅ Альтернативный захват завершен: %dx%d, обработано пикселей: %d", width, height, pixelsProcessed)
-	return img, nil
+	log.Printf("✅ Изображение обрезано: %dx%d", width, height)
+	return dst
 }
 
-// bitmapToImage конвертирует Windows HBITMAP в Go image.Image
-func (tw *TransparentWindow) bitmapToImage(hBitmap uintptr, width, height int) (image.Image, error) {
+// simpleBitmapToImage - упрощенная и быстрая конвертация битмапа
+func (tw *TransparentWindow) simpleBitmapToImage(hBitmap uintptr, width, height int) (image.Image, error) {
 	// Проверяем входные параметры
 	if hBitmap == 0 {
 		return nil, fmt.Errorf("некорректный хендл битмапа")
 	}
-	if width <= 0 || height <= 0 || width > 4096 || height > 4096 {
+	if width <= 0 || height <= 0 || width > 2048 || height > 2048 {
 		return nil, fmt.Errorf("некорректные размеры: %dx%d", width, height)
 	}
 
@@ -512,37 +466,37 @@ func (tw *TransparentWindow) bitmapToImage(hBitmap uintptr, width, height int) (
 	}
 	defer procReleaseDC.Call(0, hdcScreen)
 
-	// Простая структура BITMAPINFO для 24-битного RGB (проще чем 32-битный)
+	// Простая структура BITMAPINFO для 24-битного формата (быстрее)
 	type BITMAPINFO struct {
 		BmiHeader BITMAPINFOHEADER
-		BmiColors [1]uint32 // Не используется для RGB, но нужно для структуры
+		BmiColors [1]uint32
 	}
 
-	// Сначала пробуем с 24-битным форматом (проще и надежнее)
 	bi := BITMAPINFO{
 		BmiHeader: BITMAPINFOHEADER{
 			BiSize:        uint32(unsafe.Sizeof(BITMAPINFOHEADER{})),
 			BiWidth:       int32(width),
 			BiHeight:      -int32(height), // Отрицательное значение для top-down битмапа
 			BiPlanes:      1,
-			BiBitCount:    24, // 24 бита вместо 32
+			BiBitCount:    24, // 24 бита для RGB (быстрее чем 32)
 			BiCompression: 0,  // BI_RGB
 		},
 	}
 
-	// Вычисляем размер буфера (24 бита = 3 байта на пиксель)
-	stride := ((width*3 + 3) / 4) * 4 // Выравнивание по 4 байта
-	bufferSize := stride * height
+	// Вычисляем размер буфера (24 бита = 3 байта на пиксель, выровнено по 4 байта)
+	rowSize := ((width*3 + 3) / 4) * 4 // Выравнивание строки по 4 байта
+	bufferSize := rowSize * height
+
 	if bufferSize <= 0 || bufferSize > 50*1024*1024 { // Максимум 50MB
 		return nil, fmt.Errorf("слишком большой размер буфера: %d байт", bufferSize)
 	}
 
-	log.Printf("🔧 Попытка GetDIBits: 24-бит, размер=%dx%d, stride=%d, буфер=%d", width, height, stride, bufferSize)
+	log.Printf("🔧 GetDIBits: 24-бит, размер=%dx%d, буфер=%d байт", width, height, bufferSize)
 
 	// Создаем буфер для пикселей
 	pixels := make([]byte, bufferSize)
 
-	// Извлекаем пиксели из битмапа (24-битный формат)
+	// Извлекаем пиксели из битмапа
 	ret, _, _ := procGetDIBits.Call(
 		hdcScreen,
 		hBitmap,
@@ -554,14 +508,20 @@ func (tw *TransparentWindow) bitmapToImage(hBitmap uintptr, width, height int) (
 	)
 
 	if ret == 0 {
-		log.Printf("⚠️ 24-битный GetDIBits не сработал, пробуем 32-битный...")
+		// Если 24-битный формат не сработал, пробуем 32-битный
+		log.Printf("⚠️ 24-битный формат не сработал, пробуем 32-битный...")
 
-		// Если 24-битный не сработал, пробуем 32-битный
+		// Переконфигурируем для 32-битного формата
 		bi.BmiHeader.BiBitCount = 32
-		bufferSize32 := width * height * 4
+		bufferSize32 := width * height * 4 // 32 бита = 4 байта на пиксель
+
+		if bufferSize32 > 100*1024*1024 { // Максимум 100MB
+			return nil, fmt.Errorf("слишком большой размер буфера для 32-бит: %d байт", bufferSize32)
+		}
+
 		pixels32 := make([]byte, bufferSize32)
 
-		ret, _, _ = procGetDIBits.Call(
+		ret32, _, _ := procGetDIBits.Call(
 			hdcScreen,
 			hBitmap,
 			0,
@@ -571,62 +531,58 @@ func (tw *TransparentWindow) bitmapToImage(hBitmap uintptr, width, height int) (
 			DIB_RGB_COLORS,
 		)
 
-		if ret == 0 {
-			return nil, fmt.Errorf("GetDIBits не сработал ни с 24-битным, ни с 32-битным форматом")
+		if ret32 == 0 {
+			return nil, fmt.Errorf("GetDIBits не сработал ни для 24-битного, ни для 32-битного формата")
 		}
 
-		log.Printf("🔧 32-битный GetDIBits результат: %d, размер буфера: %d", ret, len(pixels32))
-		return tw.convertPixels32(pixels32, width, height)
+		log.Printf("✅ GetDIBits 32-бит результат: %d, размер буфера: %d", ret32, len(pixels32))
+
+		// Конвертируем пиксели из BGRA в RGBA
+		img := image.NewRGBA(image.Rect(0, 0, width, height))
+
+		pixelIndex := 0
+		for y := 0; y < height; y++ {
+			for x := 0; x < width; x++ {
+				if pixelIndex+3 < len(pixels32) {
+					b := pixels32[pixelIndex]
+					g := pixels32[pixelIndex+1]
+					r := pixels32[pixelIndex+2]
+					a := pixels32[pixelIndex+3]
+
+					if a == 0 {
+						a = 255
+					}
+
+					img.Set(x, y, color.RGBA{R: r, G: g, B: b, A: a})
+				}
+				pixelIndex += 4
+			}
+		}
+
+		log.Printf("🎨 32-битное изображение конвертировано: %dx%d", width, height)
+		return img, nil
 	}
 
-	log.Printf("🔧 24-битный GetDIBits результат: %d, размер буфера: %d", ret, len(pixels))
-	return tw.convertPixels24(pixels, width, height, stride)
-}
+	log.Printf("✅ GetDIBits результат: %d, размер буфера: %d", ret, len(pixels))
 
-// convertPixels24 конвертирует 24-битные пиксели в Go image
-func (tw *TransparentWindow) convertPixels24(pixels []byte, width, height, stride int) (image.Image, error) {
+	// Конвертируем пиксели из BGR в RGB
 	img := image.NewRGBA(image.Rect(0, 0, width, height))
 
 	for y := 0; y < height; y++ {
+		rowOffset := y * rowSize
 		for x := 0; x < width; x++ {
-			offset := y*stride + x*3
-			if offset+2 < len(pixels) {
-				b := pixels[offset]
-				g := pixels[offset+1]
-				r := pixels[offset+2]
+			pixelOffset := rowOffset + x*3
+			if pixelOffset+2 < len(pixels) {
+				b := pixels[pixelOffset]
+				g := pixels[pixelOffset+1]
+				r := pixels[pixelOffset+2]
+
 				img.Set(x, y, color.RGBA{R: r, G: g, B: b, A: 255})
 			}
 		}
 	}
 
 	log.Printf("🎨 24-битное изображение конвертировано: %dx%d", width, height)
-	return img, nil
-}
-
-// convertPixels32 конвертирует 32-битные пиксели в Go image
-func (tw *TransparentWindow) convertPixels32(pixels []byte, width, height int) (image.Image, error) {
-	img := image.NewRGBA(image.Rect(0, 0, width, height))
-
-	pixelIndex := 0
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
-			if pixelIndex+3 < len(pixels) {
-				b := pixels[pixelIndex]
-				g := pixels[pixelIndex+1]
-				r := pixels[pixelIndex+2]
-				a := pixels[pixelIndex+3]
-
-				if a == 0 {
-					a = 255
-				}
-
-				img.Set(x, y, color.RGBA{R: r, G: g, B: b, A: a})
-			}
-			pixelIndex += 4
-		}
-	}
-
-	log.Printf("🎨 32-битное изображение конвертировано: %dx%d, обработано пикселей: %d", width, height, pixelIndex/4)
 	return img, nil
 }
 
