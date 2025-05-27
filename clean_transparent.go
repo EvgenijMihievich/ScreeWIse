@@ -211,7 +211,7 @@ func (m *MouseEventHandler) MouseMoved(event *desktop.MouseEvent) {
 // NewTransparentWindow создает новое прозрачное окно
 func NewTransparentWindow() *TransparentWindow {
 	tw := &TransparentWindow{
-		transparency: 80,  // полупрозрачное
+		transparency: 30,  // Делаем почти невидимым (было 80)
 		width:        600, // Увеличиваем ширину
 		height:       400, // Увеличиваем высоту
 		currentX:     100,
@@ -239,14 +239,14 @@ func (tw *TransparentWindow) setupContent() {
 
 	// Видимая рамка для демонстрации
 	border := canvas.NewRectangle(color.RGBA{R: 0, G: 0, B: 0, A: 0})
-	border.StrokeColor = color.RGBA{R: 0, G: 255, B: 255, A: 200}
-	border.StrokeWidth = 2
+	border.StrokeColor = color.RGBA{R: 0, G: 255, B: 255, A: 50}
+	border.StrokeWidth = 1
 
 	// Текст с инструкциями
 	label := widget.NewLabel("🪟 Прозрачное окно с захватом экрана\n\n🖱️ Левая кнопка: перетащить окно\n📸 Правая кнопка: захватить экран\n❌ Закрыть окно для выхода")
 	label.Alignment = fyne.TextAlignCenter
 
-	textBg := canvas.NewRectangle(color.RGBA{R: 30, G: 30, B: 30, A: 120})
+	textBg := canvas.NewRectangle(color.RGBA{R: 30, G: 30, B: 30, A: 40})
 
 	// Создаем обработчик событий мыши
 	mouseHandler := &MouseEventHandler{window: tw}
