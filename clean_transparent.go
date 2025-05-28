@@ -3,14 +3,22 @@
 package main
 
 import (
+	"bytes"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"log"
+	"mime/multipart"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -55,6 +63,16 @@ const (
 	VK_RCONTROL = 0xA3
 	VK_LMENU    = 0xA4 // Left Alt
 	VK_RMENU    = 0xA5 // Right Alt
+)
+
+// GigaChat API константы
+const (
+	GIGACHAT_TOKEN_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
+	GIGACHAT_BASE_URL  = "https://gigachat.devices.sberbank.ru/api/v1"
+	GIGACHAT_FILES_URL = "https://gigachat.devices.sberbank.ru/api/v1/files"
+	CLIENT_ID          = "9c9bf947-49ef-478f-bbf9-fce06e59e87e"
+	SCOPE              = "GIGACHAT_API_PERS"
+	AUTHORIZATION_KEY  = "OWM5YmY5NDctNDllZi00NzhmLWJiZjktZmNlMDZlNTllODdlOjQ5M2UwZGFkLTU4MTctNDY2Yy1hODlkLTIwMDY3NzYwMGExZQ=="
 )
 
 // Windows API функции
@@ -131,6 +149,9 @@ type TransparentWindow struct {
 
 	// Мьютекс для предотвращения одновременных захватов экрана
 	mutex sync.Mutex
+
+	// GigaChat клиент
+	gigaChatClient *GigaChatClient
 }
 
 // MouseEventHandler обрабатывает события мыши для перемещения
@@ -176,10 +197,10 @@ func (m *MouseEventHandler) MouseDown(event *desktop.MouseEvent) {
 			m.window.windowStartY = rect[1]
 		}
 	} else if event.Button == desktop.MouseButtonSecondary {
-		log.Println("📸 Правый клик - захватываем область экрана")
+		log.Println("📸 Правый клик - захватываем область экрана и отправляем в GigaChat")
 
 		// Захватываем область экрана под окном
-		_, err := m.window.CaptureScreenArea()
+		capturedImage, err := m.window.CaptureScreenArea()
 		if err != nil {
 			log.Printf("❌ Ошибка захвата экрана: %v", err)
 			return
@@ -191,6 +212,29 @@ func (m *MouseEventHandler) MouseDown(event *desktop.MouseEvent) {
 		} else {
 			log.Println("✅ Изображение захвачено и сохранено!")
 		}
+
+		// Отправляем изображение в GigaChat для анализа в отдельной горутине
+		go func() {
+			log.Println("🚀 Запускаем анализ изображения в GigaChat...")
+
+			analysis, err := m.window.gigaChatClient.analyzeImage(capturedImage)
+			if err != nil {
+				log.Printf("❌ Ошибка анализа в GigaChat: %v", err)
+				return
+			}
+
+			// Сохраняем анализ в файл
+			if err := m.window.SaveAnalysisResult(analysis); err != nil {
+				log.Printf("❌ Ошибка сохранения анализа: %v", err)
+			} else {
+				log.Println("🎯 Анализ от GigaChat сохранен!")
+			}
+
+			// Выводим анализ в консоль
+			log.Println("📝 === АНАЛИЗ ОТ GIGACHAT ===")
+			log.Println(analysis)
+			log.Println("📝 === КОНЕЦ АНАЛИЗА ===")
+		}()
 	} else if event.Button == desktop.MouseButtonTertiary {
 		log.Println("🔄 Средний клик - переключаем режим click-through")
 		m.window.ToggleClickThrough()
@@ -220,7 +264,7 @@ func (m *MouseEventHandler) MouseMoved(event *desktop.MouseEvent) {
 		if m.window.hwnd != 0 {
 			result, _, _ := procSetWindowPos.Call(
 				m.window.hwnd,
-				0,asd
+				0,
 				uintptr(newX),
 				uintptr(newY),
 				0, 0,
@@ -238,11 +282,12 @@ func (m *MouseEventHandler) MouseMoved(event *desktop.MouseEvent) {
 // NewTransparentWindow создает новое прозрачное окно
 func NewTransparentWindow() *TransparentWindow {
 	tw := &TransparentWindow{
-		transparency: 30,  // Делаем почти невидимым (было 80)
-		width:        600, // Увеличиваем ширину
-		height:       400, // Увеличиваем высоту
-		currentX:     100,
-		currentY:     100,
+		transparency:   30,  // Делаем почти невидимым (было 80)
+		width:          600, // Увеличиваем ширину
+		height:         400, // Увеличиваем высоту
+		currentX:       100,
+		currentY:       100,
+		gigaChatClient: NewGigaChatClient(), // Инициализируем GigaChat клиент
 	}
 
 	tw.app = app.New()
@@ -270,7 +315,7 @@ func (tw *TransparentWindow) setupContent() {
 	border.StrokeWidth = 1
 
 	// Текст с инструкциями
-	label := widget.NewLabel("🪟 Прозрачное окно с захватом экрана\n\n🖱️ Левая кнопка: перетащить окно\n📸 Правая кнопка: захватить экран\n🔄 Средняя кнопка: переключить click-through\n⌨️ Ctrl+Alt+F12: вернуться к управлению\n❌ Закрыть окно для выхода")
+	label := widget.NewLabel("🪟 Прозрачное окно с захватом экрана + GigaChat\n\n🖱️ Левая кнопка: перетащить окно\n📸 Правая кнопка: захватить экран + анализ изображения GigaChat\n🔄 Средняя кнопка: переключить click-through\n⌨️ Ctrl+Alt+F12: вернуться к управлению\n💾 Скриншоты: ./screenshots/\n📄 Анализы: ./analysis/\n❌ Закрыть окно для выхода")
 	label.Alignment = fyne.TextAlignCenter
 
 	textBg := canvas.NewRectangle(color.RGBA{R: 30, G: 30, B: 30, A: 40})
@@ -753,16 +798,450 @@ func (tw *TransparentWindow) SaveCapturedImage() error {
 	return nil
 }
 
+// SaveAnalysisResult сохраняет результат анализа от GigaChat в текстовый файл
+func (tw *TransparentWindow) SaveAnalysisResult(analysis string) error {
+	// Создаем имя файла с временной меткой
+	timestamp := time.Now().Format("2006-01-02_15-04-05")
+	filename := fmt.Sprintf("analysis_%s.txt", timestamp)
+
+	// Создаем папку для анализов, если её нет
+	analysisDir := "analysis"
+	if err := os.MkdirAll(analysisDir, 0755); err != nil {
+		return fmt.Errorf("не удалось создать папку для анализов: %v", err)
+	}
+
+	filepath := filepath.Join(analysisDir, filename)
+
+	// Создаем файл
+	file, err := os.Create(filepath)
+	if err != nil {
+		return fmt.Errorf("не удалось создать файл: %v", err)
+	}
+	defer file.Close()
+
+	// Записываем анализ в файл
+	header := fmt.Sprintf("=== АНАЛИЗ ИЗОБРАЖЕНИЯ ОТ GIGACHAT ===\nВремя: %s\n\n",
+		time.Now().Format("2006-01-02 15:04:05"))
+
+	if _, err := file.WriteString(header + analysis); err != nil {
+		return fmt.Errorf("не удалось записать анализ: %v", err)
+	}
+
+	log.Printf("📄 Анализ сохранен: %s", filepath)
+	return nil
+}
+
+// Структуры для GigaChat API
+type TokenRequest struct {
+	Scope string `json:"scope"`
+}
+
+type TokenResponse struct {
+	AccessToken string `json:"access_token"`
+	ExpiresAt   int64  `json:"expires_at"`
+}
+
+// FileUploadResponse структура ответа при загрузке файла
+type FileUploadResponse struct {
+	ID       string `json:"id"`
+	Object   string `json:"object"`
+	Bytes    int    `json:"bytes"`
+	Created  int64  `json:"created_at"`
+	Filename string `json:"filename"`
+	Purpose  string `json:"purpose"`
+}
+
+// ChatMessage структура для сообщений в чате с поддержкой файлов
+type ChatMessage struct {
+	Role        string   `json:"role"`
+	Content     string   `json:"content"`
+	Attachments []string `json:"attachments,omitempty"`
+}
+
+type ChatRequest struct {
+	Model    string        `json:"model"`
+	Messages []ChatMessage `json:"messages"`
+	Stream   bool          `json:"stream"`
+}
+
+type ChatChoice struct {
+	Message      ChatMessage `json:"message"`
+	Index        int         `json:"index"`
+	FinishReason string      `json:"finish_reason"`
+}
+
+type ChatResponse struct {
+	Choices []ChatChoice `json:"choices"`
+	Created int64        `json:"created"`
+	Model   string       `json:"model"`
+	Object  string       `json:"object"`
+}
+
+// GigaChat клиент
+type GigaChatClient struct {
+	httpClient   *http.Client
+	accessToken  string
+	tokenExpires int64
+	mutex        sync.Mutex
+}
+
+// generateUUID4 генерирует UUID версии 4 для заголовка RqUID
+func generateUUID4() string {
+	uuid := make([]byte, 16)
+	_, err := rand.Read(uuid)
+	if err != nil {
+		// Fallback на время, если crypto/rand недоступен
+		timestamp := time.Now().UnixNano()
+		return fmt.Sprintf("%x-%x-%x-%x-%x",
+			timestamp&0xffffffff,
+			(timestamp>>32)&0xffff,
+			((timestamp>>48)&0x0fff)|0x4000,
+			((timestamp>>60)&0x3fff)|0x8000,
+			timestamp&0xffffffffffff)
+	}
+
+	// Устанавливаем версию (4) и вариант согласно RFC 4122
+	uuid[6] = (uuid[6] & 0x0f) | 0x40 // Версия 4
+	uuid[8] = (uuid[8] & 0x3f) | 0x80 // Вариант 10
+
+	return fmt.Sprintf("%x-%x-%x-%x-%x",
+		uuid[0:4], uuid[4:6], uuid[6:8], uuid[8:10], uuid[10:16])
+}
+
+// NewGigaChatClient создает новый клиент для GigaChat API
+func NewGigaChatClient() *GigaChatClient {
+	// Создаем HTTP клиент с настройкой для работы с российскими сертификатами
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, // Игнорируем проверку сертификатов для GigaChat API
+		},
+	}
+
+	return &GigaChatClient{
+		httpClient: &http.Client{
+			Timeout:   15 * time.Second, // Уменьшаем таймаут с 30 до 15 секунд
+			Transport: tr,
+		},
+	}
+}
+
+// getAccessToken получает токен доступа для GigaChat API
+func (gc *GigaChatClient) getAccessToken() error {
+	gc.mutex.Lock()
+	defer gc.mutex.Unlock()
+
+	// Проверяем, не истек ли текущий токен
+	if gc.accessToken != "" && time.Now().Unix() < gc.tokenExpires-60 {
+		return nil // Токен еще действителен
+	}
+
+	log.Println("🔑 Получаем новый токен доступа для GigaChat...")
+
+	// Подготавливаем данные для запроса в формате form-urlencoded
+	data := fmt.Sprintf("scope=%s", SCOPE)
+
+	log.Printf("📤 Отправляем запрос токена: %s", data)
+
+	// Создаем HTTP запрос
+	req, err := http.NewRequest("POST", GIGACHAT_TOKEN_URL, strings.NewReader(data))
+	if err != nil {
+		log.Printf("❌ Ошибка создания запроса: %v", err)
+		return fmt.Errorf("ошибка создания запроса: %v", err)
+	}
+
+	// Устанавливаем заголовки
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("RqUID", generateUUID4())
+	req.Header.Set("Authorization", "Basic "+AUTHORIZATION_KEY)
+
+	log.Printf("🌐 URL: %s", req.URL.String())
+	log.Printf("📋 Заголовки: Content-Type=%s, Authorization=Basic %s...",
+		req.Header.Get("Content-Type"), AUTHORIZATION_KEY[:20])
+
+	// Выполняем запрос с таймаутом
+	log.Println("⏳ Отправляем запрос токена...")
+	resp, err := gc.httpClient.Do(req)
+	if err != nil {
+		log.Printf("❌ Ошибка выполнения запроса токена: %v", err)
+		return fmt.Errorf("ошибка выполнения запроса: %v", err)
+	}
+	defer resp.Body.Close()
+
+	// Читаем ответ
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		log.Printf("❌ Ошибка чтения ответа токена: %v", err)
+		return fmt.Errorf("ошибка чтения ответа: %v", err)
+	}
+
+	log.Printf("📥 Статус ответа: %d", resp.StatusCode)
+	log.Printf("📥 Тело ответа: %s", string(body))
+
+	if resp.StatusCode != http.StatusOK {
+		// Детальная обработка различных ошибок
+		switch resp.StatusCode {
+		case 400:
+			log.Printf("❌ Ошибка 400 - неверные параметры запроса")
+			return fmt.Errorf("ошибка 400 - неверные параметры запроса: %s", string(body))
+		case 401:
+			log.Printf("❌ Ошибка 401 - неверная авторизация")
+			return fmt.Errorf("ошибка 401 - неверная авторизация: %s", string(body))
+		case 403:
+			log.Printf("❌ Ошибка 403 - доступ запрещен")
+			return fmt.Errorf("ошибка 403 - доступ запрещен. Возможно, неверный ключ авторизации или scope: %s", string(body))
+		case 429:
+			log.Printf("❌ Ошибка 429 - превышен лимит запросов")
+			return fmt.Errorf("ошибка 429 - превышен лимит запросов: %s", string(body))
+		default:
+			log.Printf("❌ Ошибка %d - неизвестная ошибка", resp.StatusCode)
+			return fmt.Errorf("ошибка получения токена: %d - %s", resp.StatusCode, string(body))
+		}
+	}
+
+	// Парсим ответ
+	var tokenResp TokenResponse
+	if err := json.Unmarshal(body, &tokenResp); err != nil {
+		log.Printf("❌ Ошибка парсинга ответа токена: %v", err)
+		return fmt.Errorf("ошибка парсинга ответа токена: %v", err)
+	}
+
+	// Сохраняем токен
+	gc.accessToken = tokenResp.AccessToken
+	gc.tokenExpires = tokenResp.ExpiresAt
+
+	log.Printf("✅ Токен доступа получен, действителен до: %s",
+		time.Unix(tokenResp.ExpiresAt, 0).Format("2006-01-02 15:04:05"))
+
+	return nil
+}
+
+// uploadFile загружает файл в GigaChat API
+func (gc *GigaChatClient) uploadFile(imageData []byte, filename string) (string, error) {
+	log.Printf("📁 Загружаем файл в GigaChat: %s (%d байт)", filename, len(imageData))
+
+	// Проверяем токен
+	if err := gc.ensureValidToken(); err != nil {
+		log.Printf("❌ Ошибка получения токена для загрузки файла: %v", err)
+		return "", fmt.Errorf("ошибка получения токена: %v", err)
+	}
+
+	// Создаем multipart form data
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+
+	// Добавляем поле purpose
+	if err := writer.WriteField("purpose", "general"); err != nil {
+		return "", fmt.Errorf("ошибка добавления purpose: %v", err)
+	}
+
+	// Создаем form field для файла с правильным MIME-типом
+	h := make(map[string][]string)
+	h["Content-Disposition"] = []string{fmt.Sprintf(`form-data; name="file"; filename="%s"`, filename)}
+	h["Content-Type"] = []string{"image/png"} // Явно указываем MIME-тип PNG
+
+	part, err := writer.CreatePart(h)
+	if err != nil {
+		return "", fmt.Errorf("ошибка создания form field: %v", err)
+	}
+
+	// Записываем данные изображения
+	if _, err := part.Write(imageData); err != nil {
+		return "", fmt.Errorf("ошибка записи данных изображения: %v", err)
+	}
+
+	// Закрываем writer
+	if err := writer.Close(); err != nil {
+		return "", fmt.Errorf("ошибка закрытия writer: %v", err)
+	}
+
+	// Создаем HTTP запрос
+	req, err := http.NewRequest("POST", GIGACHAT_FILES_URL, &buf)
+	if err != nil {
+		return "", fmt.Errorf("ошибка создания запроса: %v", err)
+	}
+
+	// Устанавливаем заголовки
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+gc.accessToken)
+
+	log.Printf("🌐 Отправляем файл на %s с MIME-типом image/png", GIGACHAT_FILES_URL)
+
+	// Выполняем запрос
+	resp, err := gc.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("ошибка выполнения запроса: %v", err)
+	}
+	defer resp.Body.Close()
+
+	// Читаем ответ
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("ошибка чтения ответа: %v", err)
+	}
+
+	log.Printf("📥 Статус загрузки файла: %d", resp.StatusCode)
+
+	if resp.StatusCode != http.StatusOK {
+		log.Printf("❌ Ошибка загрузки файла: %s", string(body))
+		return "", fmt.Errorf("ошибка загрузки файла: %d - %s", resp.StatusCode, string(body))
+	}
+
+	// Парсим ответ
+	var uploadResp FileUploadResponse
+	if err := json.Unmarshal(body, &uploadResp); err != nil {
+		return "", fmt.Errorf("ошибка парсинга ответа загрузки: %v", err)
+	}
+
+	log.Printf("✅ Файл загружен с ID: %s", uploadResp.ID)
+	return uploadResp.ID, nil
+}
+
+// ensureValidToken проверяет действительность токена и обновляет его при необходимости
+func (gc *GigaChatClient) ensureValidToken() error {
+	// НЕ используем мьютекс здесь, так как getAccessToken уже использует его
+	log.Println("🔍 Проверяем действительность токена...")
+
+	// Проверяем, есть ли токен и не истек ли он (с запасом в 5 минут)
+	if gc.accessToken == "" || time.Now().Unix() > (gc.tokenExpires-300) {
+		log.Println("🔄 Токен отсутствует или истекает, обновляем...")
+		return gc.getAccessToken()
+	}
+
+	log.Println("✅ Токен действителен")
+	return nil
+}
+
+// analyzeImage отправляет скриншот в GigaChat для анализа изображения
+func (gc *GigaChatClient) analyzeImage(img image.Image) (string, error) {
+	log.Println("🤖 Отправляем изображение в GigaChat для анализа...")
+
+	// Проверяем токен
+	if err := gc.ensureValidToken(); err != nil {
+		log.Printf("❌ Ошибка получения токена для анализа: %v", err)
+		return "", fmt.Errorf("ошибка получения токена: %v", err)
+	}
+
+	// Конвертируем изображение в PNG байты
+	var imgBuffer bytes.Buffer
+	if err := png.Encode(&imgBuffer, img); err != nil {
+		log.Printf("❌ Ошибка кодирования изображения в PNG: %v", err)
+		return "", fmt.Errorf("ошибка кодирования изображения: %v", err)
+	}
+
+	// Создаем имя файла с временной меткой
+	timestamp := time.Now().Format("2006-01-02_15-04-05")
+	filename := fmt.Sprintf("screenshot_%s.png", timestamp)
+
+	// Загружаем файл в GigaChat
+	fileID, err := gc.uploadFile(imgBuffer.Bytes(), filename)
+	if err != nil {
+		log.Printf("❌ Ошибка загрузки файла: %v", err)
+		return "", fmt.Errorf("ошибка загрузки файла: %v", err)
+	}
+
+	// Получаем размеры изображения для контекста
+	bounds := img.Bounds()
+	width := bounds.Dx()
+	height := bounds.Dy()
+
+	// Создаем сообщение с прикрепленным изображением
+	prompt := fmt.Sprintf("Проанализируй это изображение размером %dx%d пикселей. "+
+		"Опиши что ты видишь на изображении максимально подробно. "+
+		"Определи тип контента (интерфейс приложения, веб-страница, документ, и т.д.) "+
+		"и предложи возможные действия или анализ.", width, height)
+
+	chatRequest := ChatRequest{
+		Model: "GigaChat-Pro",
+		Messages: []ChatMessage{
+			{
+				Role:    "user",
+				Content: prompt,
+				Attachments: []string{
+					fileID,
+				},
+			},
+		},
+		Stream: false,
+	}
+
+	jsonData, err := json.Marshal(chatRequest)
+	if err != nil {
+		log.Printf("❌ Ошибка сериализации запроса чата: %v", err)
+		return "", fmt.Errorf("ошибка сериализации запроса чата: %v", err)
+	}
+
+	// Логируем JSON для отладки (без полного содержимого, чтобы не засорять лог)
+	log.Printf("📋 Отправляем запрос на анализ изображения с файлом ID: %s", fileID)
+
+	// Создаем HTTP запрос
+	req, err := http.NewRequest("POST", GIGACHAT_BASE_URL+"/chat/completions", bytes.NewBuffer(jsonData))
+	if err != nil {
+		log.Printf("❌ Ошибка создания запроса чата: %v", err)
+		return "", fmt.Errorf("ошибка создания запроса чата: %v", err)
+	}
+
+	// Устанавливаем заголовки
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+gc.accessToken)
+
+	log.Println("🚀 Отправляем запрос на анализ изображения...")
+
+	// Выполняем запрос
+	resp, err := gc.httpClient.Do(req)
+	if err != nil {
+		log.Printf("❌ Ошибка выполнения запроса анализа: %v", err)
+		return "", fmt.Errorf("ошибка выполнения запроса чата: %v", err)
+	}
+	defer resp.Body.Close()
+
+	// Читаем ответ
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		log.Printf("❌ Ошибка чтения ответа анализа: %v", err)
+		return "", fmt.Errorf("ошибка чтения ответа чата: %v", err)
+	}
+
+	log.Printf("📥 Статус анализа: %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK {
+		log.Printf("❌ Ошибка анализа: статус %d", resp.StatusCode)
+		log.Printf("📥 Ответ сервера: %s", string(body))
+		return "", fmt.Errorf("ошибка анализа: %d - %s", resp.StatusCode, string(body))
+	}
+
+	// Парсим ответ
+	var chatResp ChatResponse
+	if err := json.Unmarshal(body, &chatResp); err != nil {
+		log.Printf("❌ Ошибка парсинга ответа анализа: %v", err)
+		return "", fmt.Errorf("ошибка парсинга ответа чата: %v", err)
+	}
+
+	// Извлекаем ответ
+	if len(chatResp.Choices) == 0 {
+		log.Printf("❌ Пустой ответ от GigaChat")
+		return "", fmt.Errorf("пустой ответ от GigaChat")
+	}
+
+	analysis := chatResp.Choices[0].Message.Content
+	log.Printf("🎯 Анализ изображения от GigaChat получен: %d символов", len(analysis))
+
+	return analysis, nil
+}
+
 func main() {
-	log.Println("🚀 Запуск прозрачного окна с захватом экрана")
+	log.Println("🚀 Запуск прозрачного окна с захватом экрана + GigaChat API")
 	log.Println("📋 Основано на принципах из проекта free-cluely")
 	log.Println("🖱️ Управление:")
 	log.Println("   ✋ Зажмите левую кнопку мыши и перетащите окно")
-	log.Println("   📸 Правый клик для захвата области экрана под окном")
+	log.Println("   📸 Правый клик для захвата области экрана и анализа изображения в GigaChat")
 	log.Println("   🔄 Средний клик (колесико) для переключения click-through режима")
 	log.Println("   ⌨️  Ctrl+Alt+F12 для возврата к управлению окном (в click-through режиме)")
 	log.Println("   💾 Скриншоты сохраняются в папку ./screenshots/")
+	log.Println("   📄 Анализы GigaChat сохраняются в папку ./analysis/")
 	log.Println("   ❌ Закройте окно для выхода")
+	log.Println("")
+	log.Println("🤖 GigaChat API интеграция активна! (полный анализ изображений)")
 	log.Println("")
 
 	transparentWindow := NewTransparentWindow()
