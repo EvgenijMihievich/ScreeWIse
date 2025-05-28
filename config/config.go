@@ -122,7 +122,7 @@ func NewDefaultConfig() *Config {
 // Load загружает конфигурацию из переменных окружения
 func Load() *Config {
 	// Пытаемся загрузить .env файл (не критично если не найден)
-	_ = godotenv.Load("exam.env")
+	_ = godotenv.Load(".env")
 
 	return NewDefaultConfig()
 }

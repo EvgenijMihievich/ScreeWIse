@@ -97,15 +97,10 @@ func (a *App) Initialize() error {
 
 // initLogger инициализирует систему логирования
 func (a *App) initLogger() error {
-	logger, err := logs.NewLogger("./logs", logs.INFO, true)
-	if err != nil {
-		return err
-	}
-
-	a.logger = logger
+	a.logger = logs.NewLogger(logs.INFO)
 
 	// Также инициализируем глобальный логгер
-	if err := logs.InitGlobalLogger("./logs", logs.INFO, true); err != nil {
+	if err := logs.InitGlobalLogger(logs.INFO); err != nil {
 		return err
 	}
 
@@ -117,8 +112,6 @@ func (a *App) createDirectories() error {
 	dirs := []string{
 		a.config.Files.ScreenshotDir,
 		a.config.Files.AnalysisDir,
-		"./data",
-		"./logs",
 	}
 
 	for _, dir := range dirs {
