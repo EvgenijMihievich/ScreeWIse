@@ -145,7 +145,8 @@ func (a *App) initFyneApp() error {
 		float32(a.config.Window.Width),
 		float32(a.config.Window.Height),
 	))
-	a.fyneWindow.SetFixedSize(true)
+	// Убираем фиксированный размер, разрешаем изменение размеров
+	// a.fyneWindow.SetFixedSize(true)
 	a.fyneWindow.CenterOnScreen()
 
 	// Создаем прозрачный контент
@@ -159,20 +160,16 @@ func (a *App) initFyneApp() error {
 
 // setupWindowContent настраивает содержимое окна
 func (a *App) setupWindowContent() error {
-	// Создаем прозрачный фон (не зеленый!)
+	// Создаем адаптивный прозрачный фон
 	background := canvas.NewRectangle(color.RGBA{R: 0, G: 0, B: 0, A: 1}) // Почти прозрачный черный
-	background.Resize(fyne.NewSize(
-		float32(a.config.Window.Width),
-		float32(a.config.Window.Height),
-	))
 
-	// Создаем видимую рамку для демонстрации области
+	// Создаем адаптивную видимую рамку для демонстрации области
 	border := canvas.NewRectangle(color.RGBA{R: 0, G: 255, B: 255, A: 80}) // Циан полупрозрачный
 	border.StrokeColor = color.RGBA{R: 255, G: 255, B: 0, A: 150}          // Желтая рамка
 	border.StrokeWidth = 2
 	border.FillColor = color.RGBA{R: 0, G: 0, B: 0, A: 30} // Почти прозрачная заливка
 
-	// Создаем информационную метку с инструкциями
+	// Создаем информационную метку с инструкциями (адаптивная)
 	infoLabel := widget.NewRichTextFromMarkdown(`
 ## 🖼️ Transparent Screenshot Tool
 
@@ -185,19 +182,20 @@ func (a *App) setupWindowContent() error {
 **Статус:** Готов к работе
 💾 Скриншоты: ./screenshots/
 📄 Анализы: ./analysis/
+
+📏 **Размер окна изменяется!** Потяните за края.
 `)
-	infoLabel.Resize(fyne.NewSize(400, 250))
 
 	// Создаем обработчик мыши (инициализируем после создания windowService)
 	a.mouseHandler = handlers.NewMouseHandler(nil) // Пока передаем nil
 
-	// Создаем контейнер - обработчик мыши должен быть поверх всего
+	// Создаем адаптивный контейнер - обработчик мыши должен быть поверх всего
 	content := container.NewBorder(
 		nil, nil, nil, nil, // Без границ
 		container.NewStack(
-			background, // Прозрачный фон на заднем плане
-			border,     // Видимая рамка
-			infoLabel,  // Информация
+			background,                     // Прозрачный фон на заднем плане (растягивается автоматически)
+			border,                         // Видимая рамка (растягивается автоматически)
+			container.NewCenter(infoLabel), // Информация по центру
 		),
 	)
 
