@@ -70,6 +70,8 @@ type WindowsAPI struct {
 	procDeleteObject           *syscall.LazyProc
 	procDeleteDC               *syscall.LazyProc
 	procGetDIBits              *syscall.LazyProc
+	procGetClientRect          *syscall.LazyProc
+	procClientToScreen         *syscall.LazyProc
 }
 
 // NewWindowsAPI создает новый экземпляр Windows API
@@ -103,6 +105,8 @@ func NewWindowsAPI() *WindowsAPI {
 	api.procDeleteObject = api.gdi32.NewProc("DeleteObject")
 	api.procDeleteDC = api.gdi32.NewProc("DeleteDC")
 	api.procGetDIBits = api.gdi32.NewProc("GetDIBits")
+	api.procGetClientRect = api.user32.NewProc("GetClientRect")
+	api.procClientToScreen = api.user32.NewProc("ClientToScreen")
 
 	return api
 }
@@ -161,6 +165,45 @@ func (api *WindowsAPI) GetWindowRect(hwnd uintptr) (x, y, width, height int32, e
 	}
 
 	return rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1], nil
+}
+
+// GetClientRect получает размеры клиентской области окна
+func (api *WindowsAPI) GetClientRect(hwnd uintptr) (width, height int32, err error) {
+	var rect [4]int32
+	ret, _, _ := api.procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rect[0])))
+	if ret == 0 {
+		return 0, 0, fmt.Errorf("не удалось получить размеры клиентской области")
+	}
+
+	return rect[2] - rect[0], rect[3] - rect[1], nil
+}
+
+// ClientToScreen преобразует координаты клиентской области в экранные координаты
+func (api *WindowsAPI) ClientToScreen(hwnd uintptr, x, y int32) (screenX, screenY int32, err error) {
+	point := [2]int32{x, y}
+	ret, _, _ := api.procClientToScreen.Call(hwnd, uintptr(unsafe.Pointer(&point[0])))
+	if ret == 0 {
+		return 0, 0, fmt.Errorf("не удалось преобразовать координаты")
+	}
+
+	return point[0], point[1], nil
+}
+
+// GetClientAreaScreenCoords получает координаты клиентской области в экранных координатах
+func (api *WindowsAPI) GetClientAreaScreenCoords(hwnd uintptr) (x, y, width, height int32, err error) {
+	// Получаем размеры клиентской области
+	clientWidth, clientHeight, err := api.GetClientRect(hwnd)
+	if err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("ошибка получения клиентской области: %v", err)
+	}
+
+	// Преобразуем левый верхний угол клиентской области в экранные координаты
+	screenX, screenY, err := api.ClientToScreen(hwnd, 0, 0)
+	if err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("ошибка преобразования координат: %v", err)
+	}
+
+	return screenX, screenY, clientWidth, clientHeight, nil
 }
 
 // SetWindowTransparency устанавливает прозрачность окна
@@ -303,4 +346,74 @@ func (api *WindowsAPI) DeleteObject(obj uintptr) {
 // DeleteDC удаляет контекст устройства
 func (api *WindowsAPI) DeleteDC(hdc uintptr) {
 	api.procDeleteDC.Call(hdc)
+}
+
+// GetFyneContentAreaCoords получает точные координаты области содержимого Fyne окна
+// с учетом заголовка, рамок и внутренних отступов Fyne
+func (api *WindowsAPI) GetFyneContentAreaCoords(hwnd uintptr) (x, y, width, height int32, err error) {
+	// Получаем координаты всего окна
+	windowX, windowY, windowWidth, windowHeight, err := api.GetWindowRect(hwnd)
+	if err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("ошибка получения координат окна: %v", err)
+	}
+
+	// Получаем размеры клиентской области
+	clientWidth, clientHeight, err := api.GetClientRect(hwnd)
+	if err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("ошибка получения клиентской области: %v", err)
+	}
+
+	// Вычисляем размеры рамок окна
+	borderWidth := (windowWidth - clientWidth) / 2
+	titleBarHeight := windowHeight - clientHeight - borderWidth
+
+	// Координаты клиентской области в экранных координатах
+	clientX := windowX + borderWidth
+	clientY := windowY + titleBarHeight
+
+	// Для Fyne окон нужно учесть дополнительные отступы
+	// Fyne обычно добавляет небольшие отступы внутри клиентской области
+	fyneMarginX := int32(8) // Примерный отступ Fyne слева/справа
+	fyneMarginY := int32(8) // Примерный отступ Fyne сверху/снизу
+
+	// Итоговые координаты области содержимого
+	contentX := clientX + fyneMarginX
+	contentY := clientY + fyneMarginY
+	contentWidth := clientWidth - (fyneMarginX * 2)
+	contentHeight := clientHeight - (fyneMarginY * 2)
+
+	// Проверяем что размеры положительные
+	if contentWidth <= 0 || contentHeight <= 0 {
+		// Fallback к клиентской области без отступов
+		contentX = clientX
+		contentY = clientY
+		contentWidth = clientWidth
+		contentHeight = clientHeight
+	}
+
+	log.Printf("🔍 Анализ окна:")
+	log.Printf("   Окно: x=%d, y=%d, w=%d, h=%d", windowX, windowY, windowWidth, windowHeight)
+	log.Printf("   Клиент: x=%d, y=%d, w=%d, h=%d", clientX, clientY, clientWidth, clientHeight)
+	log.Printf("   Рамки: border=%d, title=%d", borderWidth, titleBarHeight)
+	log.Printf("   Содержимое: x=%d, y=%d, w=%d, h=%d", contentX, contentY, contentWidth, contentHeight)
+
+	return contentX, contentY, contentWidth, contentHeight, nil
+}
+
+// GetWindowContentBounds получает границы содержимого окна с автоматическим определением типа
+func (api *WindowsAPI) GetWindowContentBounds(hwnd uintptr) (x, y, width, height int32, err error) {
+	// Сначала пробуем получить точные координаты для Fyne
+	fyneX, fyneY, fyneWidth, fyneHeight, fyneErr := api.GetFyneContentAreaCoords(hwnd)
+	if fyneErr == nil && fyneWidth > 0 && fyneHeight > 0 {
+		return fyneX, fyneY, fyneWidth, fyneHeight, nil
+	}
+
+	// Если не получилось, используем клиентскую область
+	clientX, clientY, clientWidth, clientHeight, clientErr := api.GetClientAreaScreenCoords(hwnd)
+	if clientErr == nil && clientWidth > 0 && clientHeight > 0 {
+		return clientX, clientY, clientWidth, clientHeight, nil
+	}
+
+	// В крайнем случае используем координаты всего окна
+	return api.GetWindowRect(hwnd)
 }

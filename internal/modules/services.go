@@ -4,88 +4,48 @@ import (
 	"fmt"
 	"image"
 	"log"
+	"os"
+	"path/filepath"
 
 	"testtask/config"
 	"testtask/internal/infrastructure/service"
 	"testtask/internal/models"
 	"testtask/internal/provider"
-	"testtask/internal/storages"
 )
 
 // ScreenshotService сервис для работы со скриншотами
 type ScreenshotService struct {
-	screenshotRepo *storages.FileScreenshotRepository
-	infraService   *service.ScreenshotService
+	screenshotService *service.ScreenshotService
 }
 
 // NewScreenshotService создает новый сервис скриншотов
 func NewScreenshotService(cfg *config.Config) *ScreenshotService {
-	screenshotRepo := storages.NewFileScreenshotRepository(cfg.Files.ScreenshotDir + "/metadata")
-	infraService := service.NewScreenshotService(cfg)
-
 	return &ScreenshotService{
-		screenshotRepo: screenshotRepo,
-		infraService:   infraService,
+		screenshotService: service.NewScreenshotService(cfg),
 	}
 }
 
 // CaptureAndSave захватывает область экрана и сохраняет скриншот
 func (s *ScreenshotService) CaptureAndSave(x, y, width, height int32) (*models.Screenshot, error) {
-	// Захватываем скриншот
-	screenshot, err := s.infraService.CaptureArea(x, y, width, height)
-	if err != nil {
-		return nil, fmt.Errorf("ошибка захвата скриншота: %v", err)
-	}
-
-	// Сохраняем изображение
-	if err := s.infraService.SaveScreenshot(screenshot); err != nil {
-		return nil, fmt.Errorf("ошибка сохранения изображения: %v", err)
-	}
-
-	// Сохраняем метаданные
-	if err := s.screenshotRepo.Save(screenshot); err != nil {
-		log.Printf("⚠️ Ошибка сохранения метаданных скриншота: %v", err)
-		// Не прерываем выполнение, так как изображение уже сохранено
-	}
-
-	log.Printf("✅ Скриншот захвачен и сохранен: %s", screenshot.Filename)
-	return screenshot, nil
-}
-
-// GetAllScreenshots получает все сохраненные скриншоты
-func (s *ScreenshotService) GetAllScreenshots() ([]*models.Screenshot, error) {
-	return s.screenshotRepo.GetAll()
-}
-
-// GetScreenshot получает скриншот по ID
-func (s *ScreenshotService) GetScreenshot(id string) (*models.Screenshot, error) {
-	return s.screenshotRepo.GetByID(id)
-}
-
-// DeleteScreenshot удаляет скриншот
-func (s *ScreenshotService) DeleteScreenshot(id string) error {
-	return s.screenshotRepo.Delete(id)
+	return s.screenshotService.CaptureArea(x, y, width, height)
 }
 
 // AnalysisService сервис для работы с анализами изображений
 type AnalysisService struct {
-	analysisRepo   *storages.FileAnalysisRepository
+	config         *config.Config
 	gigachatClient *provider.GigaChatClient
 }
 
 // NewAnalysisService создает новый сервис анализов
 func NewAnalysisService(cfg *config.Config) *AnalysisService {
-	analysisRepo := storages.NewFileAnalysisRepository(cfg.Files.AnalysisDir + "/metadata")
-	gigachatClient := provider.NewGigaChatClient(&cfg.GigaChat)
-
 	return &AnalysisService{
-		analysisRepo:   analysisRepo,
-		gigachatClient: gigachatClient,
+		config:         cfg,
+		gigachatClient: provider.NewGigaChatClient(&cfg.GigaChat),
 	}
 }
 
-// AnalyzeImage анализирует изображение с помощью GigaChat
-func (s *AnalysisService) AnalyzeImage(img image.Image, screenshotID string) (*models.Analysis, error) {
+// AnalyzeAndSave анализирует изображение и сохраняет результат в файл
+func (s *AnalysisService) AnalyzeAndSave(img image.Image, screenshotID string) (*models.Analysis, error) {
 	log.Println("🤖 Начинаем анализ изображения в GigaChat...")
 
 	// Отправляем изображение на анализ
@@ -95,71 +55,58 @@ func (s *AnalysisService) AnalyzeImage(img image.Image, screenshotID string) (*m
 	}
 
 	// Создаем объект анализа
-	analysis := models.NewAnalysis(screenshotID, analysisText, "GigaChat-Pro")
+	analysis := models.NewAnalysis(screenshotID, analysisText, s.config.GigaChat.Model)
 
-	// Сохраняем анализ в репозиторий
-	if err := s.analysisRepo.Save(analysis); err != nil {
-		log.Printf("⚠️ Ошибка сохранения метаданных анализа: %v", err)
-		// Не прерываем выполнение
+	// Сохраняем анализ в файл
+	if err := s.saveAnalysisToFile(analysis); err != nil {
+		log.Printf("⚠️ Ошибка сохранения анализа в файл: %v", err)
+		// Не прерываем выполнение, возвращаем анализ
 	}
 
 	log.Printf("✅ Анализ изображения завершен: %d символов", len(analysisText))
 	return analysis, nil
 }
 
-// GetAnalysesByScreenshot получает анализы для конкретного скриншота
-func (s *AnalysisService) GetAnalysesByScreenshot(screenshotID string) ([]*models.Analysis, error) {
-	return s.analysisRepo.GetByScreenshotID(screenshotID)
-}
+// saveAnalysisToFile сохраняет результат анализа в текстовый файл
+func (s *AnalysisService) saveAnalysisToFile(analysis *models.Analysis) error {
+	// Создаем содержимое файла
+	content := fmt.Sprintf("=== АНАЛИЗ ИЗОБРАЖЕНИЯ ОТ GIGACHAT ===\n"+
+		"ID анализа: %s\n"+
+		"ID скриншота: %s\n"+
+		"Модель: %s\n"+
+		"Время: %s\n\n"+
+		"%s",
+		analysis.ID,
+		analysis.ScreenshotID,
+		analysis.Model,
+		analysis.Timestamp.Format("2006-01-02 15:04:05"),
+		analysis.Content)
 
-// GetAllAnalyses получает все анализы
-func (s *AnalysisService) GetAllAnalyses() ([]*models.Analysis, error) {
-	return s.analysisRepo.GetAll()
-}
-
-// GetAnalysis получает анализ по ID
-func (s *AnalysisService) GetAnalysis(id string) (*models.Analysis, error) {
-	return s.analysisRepo.GetByID(id)
-}
-
-// DeleteAnalysis удаляет анализ
-func (s *AnalysisService) DeleteAnalysis(id string) error {
-	return s.analysisRepo.Delete(id)
-}
-
-// StateService сервис для работы с состоянием приложения
-type StateService struct {
-	stateRepo  *storages.FileWindowStateRepository
-	configRepo *storages.FileConfigRepository
-}
-
-// NewStateService создает новый сервис состояния
-func NewStateService(stateFile, configFile string) *StateService {
-	stateRepo := storages.NewFileWindowStateRepository(stateFile)
-	configRepo := storages.NewFileConfigRepository(configFile)
-
-	return &StateService{
-		stateRepo:  stateRepo,
-		configRepo: configRepo,
+	// Создаем папку для анализов, если её нет
+	analysisDir := s.config.Files.AnalysisDir
+	if err := os.MkdirAll(analysisDir, 0755); err != nil {
+		return fmt.Errorf("не удалось создать папку для анализов: %v", err)
 	}
-}
 
-// SaveWindowState сохраняет состояние окна
-func (s *StateService) SaveWindowState(state *models.WindowState) error {
-	return s.stateRepo.Save(state)
-}
+	// Создаем имя файла
+	filename := fmt.Sprintf("analysis_%s.txt", analysis.ID)
+	filepath := filepath.Join(analysisDir, filename)
 
-// LoadWindowState загружает состояние окна
-func (s *StateService) LoadWindowState() (*models.WindowState, error) {
-	return s.stateRepo.Load()
-}
+	// Создаем файл
+	file, err := os.Create(filepath)
+	if err != nil {
+		return fmt.Errorf("не удалось создать файл: %v", err)
+	}
+	defer file.Close()
 
-// SaveWindowConfig сохраняет конфигурацию окна
-func (s *StateService) SaveWindowConfig(config *models.WindowConfig) error {
-	return s.configRepo.SaveConfig(config)
-}
+	// Записываем содержимое в файл
+	if _, err := file.WriteString(content); err != nil {
+		return fmt.Errorf("не удалось записать анализ: %v", err)
+	}
 
-// LoadWindowConfig загружает конфигурацию окна
-func (s *StateService) LoadWindowConfig() (*models.WindowConfig, error) {
-	return s.configRepo.LoadConfig()
+	// Обновляем путь к файлу в модели
+	analysis.FilePath = filepath
+
+	log.Printf("📄 Анализ сохранен в файл: %s", filepath)
+	return nil
 }

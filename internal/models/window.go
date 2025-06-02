@@ -4,9 +4,12 @@ import (
 	"image"
 	"sync"
 	"time"
-
-	"fyne.io/fyne/v2"
 )
+
+// WindowCoordinateProvider интерфейс для получения координат окна
+type WindowCoordinateProvider interface {
+	GetWindowRect(hwnd uintptr) (x, y, width, height int32, err error)
+}
 
 // WindowState представляет состояние прозрачного окна
 type WindowState struct {
@@ -55,7 +58,6 @@ type Analysis struct {
 	Timestamp    time.Time `json:"timestamp"`
 	FilePath     string    `json:"file_path"`
 	Model        string    `json:"model"`
-	ProcessTime  duration  `json:"process_time"`
 }
 
 // MouseEvent представляет событие мыши
@@ -95,14 +97,6 @@ func (t MouseEventType) String() string {
 	}
 }
 
-// Для совместимости добавляем алиасы с префиксом
-const (
-	MouseEventDown  = MouseDown
-	MouseEventUp    = MouseUp
-	MouseEventMove  = MouseMove
-	MouseEventClick = MouseClick
-)
-
 // MouseButton кнопка мыши
 type MouseButton int
 
@@ -111,45 +105,6 @@ const (
 	MouseButtonSecondary                    // Правая кнопка
 	MouseButtonTertiary                     // Средняя кнопка (колесико)
 )
-
-// WindowConfig конфигурация окна (DTO)
-type WindowConfig struct {
-	Width        int32  `json:"width"`
-	Height       int32  `json:"height"`
-	X            int32  `json:"x"`
-	Y            int32  `json:"y"`
-	Transparency uint8  `json:"transparency"`
-	Title        string `json:"title"`
-	Decorated    bool   `json:"decorated"`
-	Topmost      bool   `json:"topmost"`
-}
-
-// FyneWindow интерфейс для работы с Fyne окном
-type FyneWindow interface {
-	Show()
-	Hide()
-	Close()
-	Resize(size fyne.Size)
-	SetContent(content fyne.CanvasObject)
-	Content() fyne.CanvasObject
-}
-
-// duration - кастомный тип для правильной сериализации time.Duration
-type duration time.Duration
-
-func (d duration) MarshalJSON() ([]byte, error) {
-	return []byte(`"` + time.Duration(d).String() + `"`), nil
-}
-
-func (d *duration) UnmarshalJSON(data []byte) error {
-	str := string(data[1 : len(data)-1]) // Убираем кавычки
-	dur, err := time.ParseDuration(str)
-	if err != nil {
-		return err
-	}
-	*d = duration(dur)
-	return nil
-}
 
 // NewWindowState создает новое состояние окна с значениями по умолчанию
 func NewWindowState() *WindowState {

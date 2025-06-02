@@ -32,14 +32,19 @@ type WindowConfig struct {
 
 // GigaChatConfig настройки GigaChat API
 type GigaChatConfig struct {
-	TokenURL       string        `json:"token_url"`
-	BaseURL        string        `json:"base_url"`
-	FilesURL       string        `json:"files_url"`
-	ClientID       string        `json:"client_id"`
-	Scope          string        `json:"scope"`
-	AuthKey        string        `json:"auth_key"`
-	Model          string        `json:"model"`
-	RequestTimeout time.Duration `json:"request_timeout"`
+	TokenURL        string        `json:"token_url"`
+	BaseURL         string        `json:"base_url"`
+	FilesURL        string        `json:"files_url"`
+	ClientID        string        `json:"client_id"`
+	Scope           string        `json:"scope"`
+	AuthKey         string        `json:"auth_key"`
+	Model           string        `json:"model"`
+	TokenTimeout    time.Duration `json:"token_timeout"`    // Таймаут для получения токена
+	UploadTimeout   time.Duration `json:"upload_timeout"`   // Таймаут для загрузки файлов
+	AnalysisTimeout time.Duration `json:"analysis_timeout"` // Таймаут для анализа изображений
+	MaxRetries      int           `json:"max_retries"`      // Максимальное количество попыток
+	RetryDelay      time.Duration `json:"retry_delay"`      // Базовая задержка между попытками
+	RetryMultiplier float64       `json:"retry_multiplier"` // Множитель для экспоненциальной задержки
 }
 
 // FilesConfig настройки работы с файлами
@@ -91,6 +96,16 @@ func getEnvDuration(key string, defaultValue time.Duration) time.Duration {
 	return defaultValue
 }
 
+// getEnvFloat64 получает переменную окружения как float64
+func getEnvFloat64(key string, defaultValue float64) float64 {
+	if value := os.Getenv(key); value != "" {
+		if floatValue, err := strconv.ParseFloat(value, 64); err == nil {
+			return floatValue
+		}
+	}
+	return defaultValue
+}
+
 // NewDefaultConfig возвращает конфигурацию по умолчанию
 func NewDefaultConfig() *Config {
 	return &Config{
@@ -103,14 +118,19 @@ func NewDefaultConfig() *Config {
 			Title:        getEnv("WINDOW_TITLE", "Transparent Overlay"),
 		},
 		GigaChat: GigaChatConfig{
-			TokenURL:       getEnv("GIGACHAT_TOKEN_URL", "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"),
-			BaseURL:        getEnv("GIGACHAT_BASE_URL", "https://gigachat.devices.sberbank.ru/api/v1"),
-			FilesURL:       getEnv("GIGACHAT_FILES_URL", "https://gigachat.devices.sberbank.ru/api/v1/files"),
-			ClientID:       getEnv("GIGACHAT_CLIENT_ID", "9c9bf947-49ef-478f-bbf9-fce06e59e87e"),
-			Scope:          getEnv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS"),
-			AuthKey:        getEnv("GIGACHAT_AUTH_KEY", "OWM5YmY5NDctNDllZi00NzhmLWJiZjktZmNlMDZlNTllODdlOjQ5M2UwZGFkLTU4MTctNDY2Yy1hODlkLTIwMDY3NzYwMGExZQ=="),
-			Model:          getEnv("GIGACHAT_MODEL", "GigaChat-Pro"),
-			RequestTimeout: getEnvDuration("GIGACHAT_REQUEST_TIMEOUT", 15*time.Second),
+			TokenURL:        getEnv("GIGACHAT_TOKEN_URL", "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"),
+			BaseURL:         getEnv("GIGACHAT_BASE_URL", "https://gigachat.devices.sberbank.ru/api/v1"),
+			FilesURL:        getEnv("GIGACHAT_FILES_URL", "https://gigachat.devices.sberbank.ru/api/v1/files"),
+			ClientID:        getEnv("GIGACHAT_CLIENT_ID", "9c9bf947-49ef-478f-bbf9-fce06e59e87e"),
+			Scope:           getEnv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS"),
+			AuthKey:         getEnv("GIGACHAT_AUTH_KEY", "OWM5YmY5NDctNDllZi00NzhmLWJiZjktZmNlMDZlNTllODdlOjQ5M2UwZGFkLTU4MTctNDY2Yy1hODlkLTIwMDY3NzYwMGExZQ=="),
+			Model:           getEnv("GIGACHAT_MODEL", "GigaChat-Pro"),
+			TokenTimeout:    getEnvDuration("GIGACHAT_TOKEN_TIMEOUT", 15*time.Second),
+			UploadTimeout:   getEnvDuration("GIGACHAT_UPLOAD_TIMEOUT", 30*time.Second),
+			AnalysisTimeout: getEnvDuration("GIGACHAT_ANALYSIS_TIMEOUT", 60*time.Second),
+			MaxRetries:      int(getEnvInt("GIGACHAT_MAX_RETRIES", 3)),
+			RetryDelay:      getEnvDuration("GIGACHAT_RETRY_DELAY", 1*time.Second),
+			RetryMultiplier: getEnvFloat64("GIGACHAT_RETRY_MULTIPLIER", 2.0),
 		},
 		Files: FilesConfig{
 			ScreenshotDir: getEnv("FILES_SCREENSHOT_DIR", "screenshots"),

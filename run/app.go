@@ -213,12 +213,15 @@ func (a *App) setupWindowContent() error {
 
 // initWindowService инициализирует сервис окна
 func (a *App) initWindowService() error {
-	a.windowService = window.NewService(a.config)
+	a.windowService = window.NewService(a.config, a.windowController)
 
 	// Подключаем windowService к mouseHandler
 	if a.mouseHandler != nil {
 		a.mouseHandler.SetWindowService(a.windowService)
 	}
+
+	// Устанавливаем windowService как провайдер координат для windowController
+	a.windowController.SetCoordinateProvider(a.windowService)
 
 	// Показываем окно
 	a.fyneWindow.Show()
@@ -317,17 +320,17 @@ func (a *App) handleMouseEvents() {
 				event.Type.String(), event.X, event.Y)
 
 			switch event.Type {
-			case models.MouseEventDown:
+			case models.MouseDown:
 				if err := a.windowService.ProcessMouseDown(event); err != nil {
 					a.logger.Error("Ошибка обработки нажатия мыши: %v", err)
 				}
 
-			case models.MouseEventMove:
+			case models.MouseMove:
 				if err := a.windowService.ProcessMouseMove(event); err != nil {
 					a.logger.Error("Ошибка обработки движения мыши: %v", err)
 				}
 
-			case models.MouseEventUp:
+			case models.MouseUp:
 				if err := a.windowService.ProcessMouseUp(event); err != nil {
 					a.logger.Error("Ошибка обработки отпускания мыши: %v", err)
 				}

@@ -2,28 +2,23 @@ package window
 
 import (
 	"fmt"
-	"image"
 	"log"
 	"sync"
 	"time"
 
 	"testtask/config"
 	"testtask/internal/infrastructure/component"
-	"testtask/internal/infrastructure/service"
 	"testtask/internal/models"
 	"testtask/internal/modules"
-	"testtask/internal/provider"
 )
 
 // Service сервис для управления окном
 type Service struct {
-	config            *config.Config
-	state             *models.WindowState
-	windowAPI         *component.WindowsAPI
-	screenshotService *service.ScreenshotService
-	gigachatClient    *provider.GigaChatClient
-	appController     *modules.ApplicationController
-	windowController  *modules.WindowController
+	config           *config.Config
+	state            *models.WindowState
+	windowAPI        *component.WindowsAPI
+	appController    *modules.ApplicationController
+	windowController *modules.WindowController
 
 	// Каналы для обработки событий
 	eventChan    chan *models.MouseEvent
@@ -36,22 +31,17 @@ type Service struct {
 }
 
 // NewService создает новый сервис окна
-func NewService(cfg *config.Config) *Service {
+func NewService(cfg *config.Config, windowController *modules.WindowController) *Service {
 	s := &Service{
-		config:            cfg,
-		state:             models.NewWindowState(),
-		windowAPI:         component.NewWindowsAPI(),
-		screenshotService: service.NewScreenshotService(cfg),
-		gigachatClient:    provider.NewGigaChatClient(&cfg.GigaChat),
-		eventChan:         make(chan *models.MouseEvent, 100),
-		hotKeyChan:        make(chan bool, 10),
-		shutdownChan:      make(chan struct{}),
+		config:           cfg,
+		state:            models.NewWindowState(),
+		windowAPI:        component.NewWindowsAPI(),
+		appController:    windowController.GetApplicationController(),
+		windowController: windowController,
+		eventChan:        make(chan *models.MouseEvent, 100),
+		hotKeyChan:       make(chan bool, 10),
+		shutdownChan:     make(chan struct{}),
 	}
-
-	// Создаем контроллеры
-	s.appController = modules.NewApplicationController(cfg)
-	s.windowController = modules.NewWindowController(s.appController)
-	s.appController.SetWindowController(s.windowController)
 
 	return s
 }
@@ -73,11 +63,13 @@ func (s *Service) InitializeWindow(title string) error {
 	s.state.Hwnd = hwnd
 	s.windowController.SetWindowHandle(hwnd)
 
-	// Получаем размеры окна
+	// Получаем координаты окна (как в clean_transparent.go)
 	x, y, width, height, err := s.windowAPI.GetWindowRect(hwnd)
 	if err != nil {
 		return fmt.Errorf("не удалось получить размеры окна: %v", err)
 	}
+
+	log.Printf("📍 Инициализация с координатами окна: x=%d, y=%d, width=%d, height=%d", x, y, width, height)
 
 	// Обновляем состояние
 	s.state.Mutex.Lock()
@@ -231,78 +223,6 @@ func (s *Service) ProcessMouseUp(event *models.MouseEvent) error {
 	return nil
 }
 
-// captureAndAnalyze захватывает область экрана и анализирует изображение
-func (s *Service) captureAndAnalyze() error {
-	if s.state.Hwnd == 0 {
-		return fmt.Errorf("окно не инициализировано")
-	}
-
-	// Получаем координаты окна
-	x, y, width, height, err := s.windowAPI.GetWindowRect(s.state.Hwnd)
-	if err != nil {
-		return fmt.Errorf("не удалось получить размеры окна: %v", err)
-	}
-
-	// Захватываем область экрана
-	screenshot, err := s.screenshotService.CaptureArea(x, y, width, height)
-	if err != nil {
-		return fmt.Errorf("не удалось захватить экран: %v", err)
-	}
-
-	// Сохраняем скриншот
-	if err := s.screenshotService.SaveScreenshot(screenshot); err != nil {
-		log.Printf("❌ Ошибка сохранения изображения: %v", err)
-	} else {
-		log.Println("✅ Изображение захвачено и сохранено!")
-	}
-
-	// Отправляем изображение в GigaChat для анализа в отдельной горутине
-	go s.analyzeScreenshotAsync(screenshot.Image)
-
-	return nil
-}
-
-// analyzeScreenshotAsync анализирует скриншот асинхронно
-func (s *Service) analyzeScreenshotAsync(img image.Image) {
-	log.Println("🚀 Запускаем анализ изображения в GigaChat...")
-
-	analysis, err := s.gigachatClient.AnalyzeImage(img)
-	if err != nil {
-		log.Printf("❌ Ошибка анализа в GigaChat: %v", err)
-		return
-	}
-
-	// Сохраняем анализ в файл
-	if err := s.saveAnalysisResult(analysis); err != nil {
-		log.Printf("❌ Ошибка сохранения анализа: %v", err)
-	} else {
-		log.Println("🎯 Анализ от GigaChat сохранен!")
-	}
-
-	// Выводим анализ в консоль
-	log.Println("📝 === АНАЛИЗ ОТ GIGACHAT ===")
-	log.Println(analysis)
-	log.Println("📝 === КОНЕЦ АНАЛИЗА ===")
-}
-
-// saveAnalysisResult сохраняет результат анализа
-func (s *Service) saveAnalysisResult(analysis string) error {
-	analysisModel := models.NewAnalysis("", analysis, s.config.GigaChat.Model)
-
-	// Создаем имя файла с временной меткой
-	timestamp := time.Now().Format("2006-01-02_15-04-05")
-	filename := fmt.Sprintf("analysis_%s.txt", timestamp)
-
-	// Создаем папку для анализов, если её нет
-	// Аналогично как в screenshot service
-	_ = s.config.Files.AnalysisDir
-	// ... (реализация сохранения в файл)
-
-	analysisModel.FilePath = filename
-	log.Printf("📄 Анализ сохранен: %s", filename)
-	return nil
-}
-
 // startHotKeyMonitoring запускает мониторинг горячих клавиш
 func (s *Service) startHotKeyMonitoring() {
 	if s.hotKeyMonitoring {
@@ -385,4 +305,9 @@ func (s *Service) Shutdown() {
 	s.wg.Wait()
 
 	log.Println("✅ Сервис окна завершен")
+}
+
+// GetWindowRect реализует интерфейс WindowCoordinateProvider
+func (s *Service) GetWindowRect(hwnd uintptr) (x, y, width, height int32, err error) {
+	return s.windowAPI.GetWindowRect(hwnd)
 }

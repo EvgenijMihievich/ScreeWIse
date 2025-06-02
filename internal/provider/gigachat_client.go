@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"io"
 	"log"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"os"
@@ -31,26 +32,39 @@ func getEnv(key, defaultValue string) string {
 
 // GigaChatClient клиент для работы с GigaChat API
 type GigaChatClient struct {
-	httpClient   *http.Client
-	config       *config.GigaChatConfig
-	accessToken  string
-	tokenExpires int64
-	mutex        sync.Mutex
+	tokenClient    *http.Client // Клиент для получения токенов
+	uploadClient   *http.Client // Клиент для загрузки файлов
+	analysisClient *http.Client // Клиент для анализа изображений
+	config         *config.GigaChatConfig
+	accessToken    string
+	tokenExpires   int64
+	mutex          sync.Mutex
 }
 
 // NewGigaChatClient создает новый клиент для GigaChat API
 func NewGigaChatClient(cfg *config.GigaChatConfig) *GigaChatClient {
-	// Создаем HTTP клиент с настройкой для работы с российскими сертификатами
+	// Создаем HTTP транспорт с настройкой для работы с российскими сертификатами
 	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true, // Игнорируем проверку сертификатов для GigaChat API
 		},
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 10,
+		IdleConnTimeout:     90 * time.Second,
 	}
 
 	return &GigaChatClient{
 		config: cfg,
-		httpClient: &http.Client{
-			Timeout:   cfg.RequestTimeout,
+		tokenClient: &http.Client{
+			Timeout:   cfg.TokenTimeout,
+			Transport: tr,
+		},
+		uploadClient: &http.Client{
+			Timeout:   cfg.UploadTimeout,
+			Transport: tr,
+		},
+		analysisClient: &http.Client{
+			Timeout:   cfg.AnalysisTimeout,
 			Transport: tr,
 		},
 	}
@@ -68,6 +82,13 @@ func (gc *GigaChatClient) GetAccessToken() error {
 
 	log.Println("🔑 Получаем новый токен доступа для GigaChat...")
 
+	return gc.retryWithBackoff("получение токена", func() error {
+		return gc.getAccessTokenInternal()
+	})
+}
+
+// getAccessTokenInternal внутренний метод получения токена без retry
+func (gc *GigaChatClient) getAccessTokenInternal() error {
 	// Подготавливаем данные для запроса в формате form-urlencoded
 	data := fmt.Sprintf("scope=%s", gc.config.Scope)
 
@@ -92,7 +113,7 @@ func (gc *GigaChatClient) GetAccessToken() error {
 
 	// Выполняем запрос с таймаутом
 	log.Println("⏳ Отправляем запрос токена...")
-	resp, err := gc.httpClient.Do(req)
+	resp, err := gc.tokenClient.Do(req)
 	if err != nil {
 		log.Printf("❌ Ошибка выполнения запроса токена: %v", err)
 		return fmt.Errorf("ошибка выполнения запроса: %v", err)
@@ -147,15 +168,65 @@ func (gc *GigaChatClient) GetAccessToken() error {
 	return nil
 }
 
-// UploadFile загружает файл в GigaChat API
-func (gc *GigaChatClient) UploadFile(fileData *models.UploadFile) (string, error) {
-	log.Printf("📁 Загружаем файл в GigaChat: %s (%d байт)", fileData.Filename, len(fileData.Data))
+// AnalyzeImage отправляет скриншот в GigaChat для анализа изображения
+func (gc *GigaChatClient) AnalyzeImage(img image.Image) (string, error) {
+	log.Println("🤖 Отправляем изображение в GigaChat для анализа...")
 
 	// Проверяем токен
 	if err := gc.ensureValidToken(); err != nil {
-		log.Printf("❌ Ошибка получения токена для загрузки файла: %v", err)
+		log.Printf("❌ Ошибка получения токена для анализа: %v", err)
 		return "", fmt.Errorf("ошибка получения токена: %v", err)
 	}
+
+	// Конвертируем изображение в PNG байты
+	var imgBuffer bytes.Buffer
+	if err := png.Encode(&imgBuffer, img); err != nil {
+		log.Printf("❌ Ошибка кодирования изображения в PNG: %v", err)
+		return "", fmt.Errorf("ошибка кодирования изображения: %v", err)
+	}
+
+	// Создаем имя файла с временной меткой
+	timestamp := time.Now().Format("2006-01-02_15-04-05")
+	filename := fmt.Sprintf("screenshot_%s.png", timestamp)
+
+	// Создаем объект для загрузки
+	uploadFile := models.NewUploadFile(imgBuffer.Bytes(), filename, "image/png")
+
+	// Загружаем файл в GigaChat с retry
+	var fileID string
+	err := gc.retryWithBackoff("загрузка файла", func() error {
+		var uploadErr error
+		fileID, uploadErr = gc.uploadFileInternal(uploadFile)
+		return uploadErr
+	})
+	if err != nil {
+		log.Printf("❌ Ошибка загрузки файла: %v", err)
+		return "", fmt.Errorf("ошибка загрузки файла: %v", err)
+	}
+
+	// Получаем размеры изображения для контекста
+	bounds := img.Bounds()
+	width := bounds.Dx()
+	height := bounds.Dy()
+
+	// Анализируем изображение с retry
+	var analysis string
+	err = gc.retryWithBackoff("анализ изображения", func() error {
+		var analysisErr error
+		analysis, analysisErr = gc.analyzeImageInternal(fileID, width, height)
+		return analysisErr
+	})
+	if err != nil {
+		log.Printf("❌ Ошибка анализа изображения: %v", err)
+		return "", fmt.Errorf("ошибка анализа изображения: %v", err)
+	}
+
+	return analysis, nil
+}
+
+// uploadFileInternal внутренний метод загрузки файла без retry
+func (gc *GigaChatClient) uploadFileInternal(fileData *models.UploadFile) (string, error) {
+	log.Printf("📁 Загружаем файл в GigaChat: %s (%d байт)", fileData.Filename, len(fileData.Data))
 
 	// Создаем multipart form data
 	var buf bytes.Buffer
@@ -199,7 +270,7 @@ func (gc *GigaChatClient) UploadFile(fileData *models.UploadFile) (string, error
 	log.Printf("🌐 Отправляем файл на %s с MIME-типом %s", gc.config.FilesURL, fileData.MimeType)
 
 	// Выполняем запрос
-	resp, err := gc.httpClient.Do(req)
+	resp, err := gc.uploadClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("ошибка выполнения запроса: %v", err)
 	}
@@ -228,42 +299,8 @@ func (gc *GigaChatClient) UploadFile(fileData *models.UploadFile) (string, error
 	return uploadResp.ID, nil
 }
 
-// AnalyzeImage отправляет скриншот в GigaChat для анализа изображения
-func (gc *GigaChatClient) AnalyzeImage(img image.Image) (string, error) {
-	log.Println("🤖 Отправляем изображение в GigaChat для анализа...")
-
-	// Проверяем токен
-	if err := gc.ensureValidToken(); err != nil {
-		log.Printf("❌ Ошибка получения токена для анализа: %v", err)
-		return "", fmt.Errorf("ошибка получения токена: %v", err)
-	}
-
-	// Конвертируем изображение в PNG байты
-	var imgBuffer bytes.Buffer
-	if err := png.Encode(&imgBuffer, img); err != nil {
-		log.Printf("❌ Ошибка кодирования изображения в PNG: %v", err)
-		return "", fmt.Errorf("ошибка кодирования изображения: %v", err)
-	}
-
-	// Создаем имя файла с временной меткой
-	timestamp := time.Now().Format("2006-01-02_15-04-05")
-	filename := fmt.Sprintf("screenshot_%s.png", timestamp)
-
-	// Создаем объект для загрузки
-	uploadFile := models.NewUploadFile(imgBuffer.Bytes(), filename, "image/png")
-
-	// Загружаем файл в GigaChat
-	fileID, err := gc.UploadFile(uploadFile)
-	if err != nil {
-		log.Printf("❌ Ошибка загрузки файла: %v", err)
-		return "", fmt.Errorf("ошибка загрузки файла: %v", err)
-	}
-
-	// Получаем размеры изображения для контекста
-	bounds := img.Bounds()
-	width := bounds.Dx()
-	height := bounds.Dy()
-
+// analyzeImageInternal внутренний метод анализа изображения без retry
+func (gc *GigaChatClient) analyzeImageInternal(fileID string, width, height int) (string, error) {
 	// Создаем сообщение с прикрепленным изображением
 	promptTemplate := getEnv("ANALYSIS_PROMPT_TEMPLATE",
 		"Проанализируй это изображение размером %dx%d пикселей. "+
@@ -311,7 +348,7 @@ func (gc *GigaChatClient) AnalyzeImage(img image.Image) (string, error) {
 	log.Println("🚀 Отправляем запрос на анализ изображения...")
 
 	// Выполняем запрос
-	resp, err := gc.httpClient.Do(req)
+	resp, err := gc.analysisClient.Do(req)
 	if err != nil {
 		log.Printf("❌ Ошибка выполнения запроса анализа: %v", err)
 		return "", fmt.Errorf("ошибка выполнения запроса чата: %v", err)
@@ -386,4 +423,74 @@ func generateUUID4() string {
 
 	return fmt.Sprintf("%x-%x-%x-%x-%x",
 		uuid[0:4], uuid[4:6], uuid[6:8], uuid[8:10], uuid[10:16])
+}
+
+// retryWithBackoff выполняет операцию с повторными попытками и экспоненциальной задержкой
+func (gc *GigaChatClient) retryWithBackoff(operation string, fn func() error) error {
+	var lastErr error
+
+	for attempt := 0; attempt <= gc.config.MaxRetries; attempt++ {
+		if attempt > 0 {
+			// Вычисляем задержку с экспоненциальным ростом
+			delay := time.Duration(float64(gc.config.RetryDelay) * math.Pow(gc.config.RetryMultiplier, float64(attempt-1)))
+			log.Printf("🔄 Попытка %d/%d для операции '%s' через %v", attempt+1, gc.config.MaxRetries+1, operation, delay)
+			time.Sleep(delay)
+		}
+
+		err := fn()
+		if err == nil {
+			if attempt > 0 {
+				log.Printf("✅ Операция '%s' успешно выполнена с попытки %d", operation, attempt+1)
+			}
+			return nil
+		}
+
+		lastErr = err
+		log.Printf("❌ Попытка %d для операции '%s' неудачна: %v", attempt+1, operation, err)
+
+		// Проверяем, стоит ли повторять попытку
+		if !gc.shouldRetry(err) {
+			log.Printf("🚫 Операция '%s' не подлежит повтору", operation)
+			break
+		}
+	}
+
+	log.Printf("❌ Все попытки для операции '%s' исчерпаны", operation)
+	return fmt.Errorf("операция '%s' не удалась после %d попыток: %v", operation, gc.config.MaxRetries+1, lastErr)
+}
+
+// shouldRetry определяет, стоит ли повторять операцию при данной ошибке
+func (gc *GigaChatClient) shouldRetry(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	errStr := err.Error()
+
+	// Повторяем при сетевых ошибках и таймаутах
+	retryableErrors := []string{
+		"context deadline exceeded",
+		"timeout",
+		"connection refused",
+		"connection reset",
+		"temporary failure",
+		"network is unreachable",
+		"no such host",
+	}
+
+	for _, retryableErr := range retryableErrors {
+		if strings.Contains(errStr, retryableErr) {
+			return true
+		}
+	}
+
+	// Повторяем при определенных HTTP статусах
+	if apiErr, ok := err.(*models.APIError); ok {
+		switch apiErr.Code {
+		case 429, 500, 502, 503, 504: // Rate limit, server errors
+			return true
+		}
+	}
+
+	return false
 }
