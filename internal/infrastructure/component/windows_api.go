@@ -40,6 +40,12 @@ const (
 	VK_RCONTROL = 0xA3
 	VK_LMENU    = 0xA4 // Left Alt
 	VK_RMENU    = 0xA5 // Right Alt
+
+	// Клавиши стрелок
+	VK_LEFT  = 0x25 // Стрелка влево
+	VK_UP    = 0x26 // Стрелка вверх
+	VK_RIGHT = 0x27 // Стрелка вправо
+	VK_DOWN  = 0x28 // Стрелка вниз
 )
 
 // WindowsAPI обертка для Windows API функций
@@ -416,4 +422,32 @@ func (api *WindowsAPI) GetWindowContentBounds(hwnd uintptr) (x, y, width, height
 
 	// В крайнем случае используем координаты всего окна
 	return api.GetWindowRect(hwnd)
+}
+
+// CheckCtrlArrowPressed проверяет нажатие комбинации Ctrl + стрелка
+func (api *WindowsAPI) CheckCtrlArrowPressed() (int, bool) {
+	// Проверяем нажатие Ctrl
+	ctrlPressed := api.CheckKeyPressed(VK_CONTROL) ||
+		api.CheckKeyPressed(VK_LCONTROL) ||
+		api.CheckKeyPressed(VK_RCONTROL)
+
+	if !ctrlPressed {
+		return 0, false
+	}
+
+	// Проверяем какая стрелка нажата
+	if api.CheckKeyPressed(VK_UP) {
+		return 0, true // ArrowUp
+	}
+	if api.CheckKeyPressed(VK_DOWN) {
+		return 1, true // ArrowDown
+	}
+	if api.CheckKeyPressed(VK_LEFT) {
+		return 2, true // ArrowLeft
+	}
+	if api.CheckKeyPressed(VK_RIGHT) {
+		return 3, true // ArrowRight
+	}
+
+	return 0, false
 }

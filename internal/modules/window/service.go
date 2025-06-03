@@ -21,13 +21,12 @@ type Service struct {
 	windowController *modules.WindowController
 
 	// Каналы для обработки событий
-	eventChan    chan *models.MouseEvent
-	hotKeyChan   chan bool
+	keyboardChan chan *models.KeyboardEvent
 	shutdownChan chan struct{}
 
 	// Горутины
-	wg               sync.WaitGroup
-	hotKeyMonitoring bool
+	wg                 sync.WaitGroup
+	arrowKeyMonitoring bool
 }
 
 // NewService создает новый сервис окна
@@ -38,8 +37,7 @@ func NewService(cfg *config.Config, windowController *modules.WindowController) 
 		windowAPI:        component.NewWindowsAPI(),
 		appController:    windowController.GetApplicationController(),
 		windowController: windowController,
-		eventChan:        make(chan *models.MouseEvent, 100),
-		hotKeyChan:       make(chan bool, 10),
+		keyboardChan:     make(chan *models.KeyboardEvent, 100),
 		shutdownChan:     make(chan struct{}),
 	}
 
@@ -63,7 +61,7 @@ func (s *Service) InitializeWindow(title string) error {
 	s.state.Hwnd = hwnd
 	s.windowController.SetWindowHandle(hwnd)
 
-	// Получаем координаты окна (как в clean_transparent.go)
+	// Получаем координаты окна
 	x, y, width, height, err := s.windowAPI.GetWindowRect(hwnd)
 	if err != nil {
 		return fmt.Errorf("не удалось получить размеры окна: %v", err)
@@ -89,11 +87,19 @@ func (s *Service) SetupTransparency(title string) error {
 		return fmt.Errorf("окно не инициализировано")
 	}
 
-	// Устанавливаем прозрачность
+	// Принудительно включаем click-through режим
+	s.state.ClickThrough = true
+
+	// Обновляем состояние в windowController напрямую
+	s.state.Mutex.Lock()
+	s.state.ClickThrough = true
+	s.state.Mutex.Unlock()
+
+	// Устанавливаем прозрачность с постоянным click-through
 	err := s.windowAPI.SetWindowTransparency(
 		s.state.Hwnd,
 		s.config.Window.Transparency,
-		s.state.ClickThrough,
+		true, // Всегда click-through
 	)
 	if err != nil {
 		return fmt.Errorf("не удалось установить прозрачность: %v", err)
@@ -104,186 +110,142 @@ func (s *Service) SetupTransparency(title string) error {
 		return fmt.Errorf("не удалось установить окно поверх всех: %v", err)
 	}
 
-	log.Println("✅ Прозрачность и topmost настроены")
+	// Запускаем мониторинг клавиш стрелок
+	s.startArrowKeyMonitoring()
+
+	log.Println("✅ Прозрачность с постоянным click-through настроена")
 	return nil
 }
 
-// ToggleClickThrough переключает режим прозрачности для кликов
-func (s *Service) ToggleClickThrough() error {
+// HandleKeyboardEvent обрабатывает события клавиатуры
+func (s *Service) HandleKeyboardEvent(event *models.KeyboardEvent) error {
+	// Отправляем событие в канал для обработки
+	select {
+	case s.keyboardChan <- event:
+		return nil
+	default:
+		return fmt.Errorf("канал событий клавиатуры переполнен")
+	}
+}
+
+// ProcessArrowMove обрабатывает перемещение окна стрелками
+func (s *Service) ProcessArrowMove(direction models.ArrowDirection) error {
 	if s.state.Hwnd == 0 {
 		return fmt.Errorf("окно не инициализировано")
 	}
 
-	// Обновляем состояние через контроллер
-	if err := s.windowController.ToggleClickThrough(); err != nil {
-		return err
-	}
-
-	// Получаем обновленное состояние
-	newState := s.windowController.GetWindowState()
-	s.state.ClickThrough = newState.ClickThrough
-
-	// Применяем изменения через Windows API
-	err := s.windowAPI.SetWindowTransparency(
-		s.state.Hwnd,
-		s.config.Window.Transparency,
-		s.state.ClickThrough,
-	)
+	// Получаем текущую позицию окна
+	currentX, currentY, _, _, err := s.windowAPI.GetWindowRect(s.state.Hwnd)
 	if err != nil {
-		return fmt.Errorf("не удалось обновить прозрачность: %v", err)
+		return fmt.Errorf("не удалось получить позицию окна: %v", err)
 	}
 
-	// Управляем мониторингом горячих клавиш
-	if s.state.ClickThrough && !s.hotKeyMonitoring {
-		s.startHotKeyMonitoring()
-	} else if !s.state.ClickThrough && s.hotKeyMonitoring {
-		s.stopHotKeyMonitoring()
-	}
+	// Определяем шаг перемещения (можно сделать настраиваемым)
+	step := int32(40)
 
-	return nil
-}
-
-// HandleMouseEvent обрабатывает события мыши
-func (s *Service) HandleMouseEvent(event *models.MouseEvent) error {
-	// Отправляем событие в канал для обработки
-	select {
-	case s.eventChan <- event:
-		return nil
+	// Вычисляем новую позицию
+	var newX, newY int32
+	switch direction {
+	case models.ArrowUp:
+		newX, newY = currentX, currentY-step
+	case models.ArrowDown:
+		newX, newY = currentX, currentY+step
+	case models.ArrowLeft:
+		newX, newY = currentX-step, currentY
+	case models.ArrowRight:
+		newX, newY = currentX+step, currentY
 	default:
-		return fmt.Errorf("канал событий переполнен")
+		return fmt.Errorf("неизвестное направление: %v", direction)
 	}
-}
 
-// ProcessMouseDown обрабатывает нажатие кнопки мыши
-func (s *Service) ProcessMouseDown(event *models.MouseEvent) error {
-	switch event.Button {
-	case models.MouseButtonPrimary:
-		// Левая кнопка - начинаем перетаскивание
-		log.Printf("🖱️ Начало перетаскивания в позиции (%.1f, %.1f)", event.X, event.Y)
-
-		// Получаем текущую позицию окна
-		if s.state.Hwnd != 0 {
-			x, y, _, _, err := s.windowAPI.GetWindowRect(s.state.Hwnd)
-			if err == nil {
-				s.windowController.UpdateDragState(true, event.X, event.Y, x, y)
-			}
-		}
-
-	case models.MouseButtonSecondary:
-		// Правая кнопка - захват экрана
-		log.Println("📸 Правый клик - захватываем область экрана")
-		if err := s.windowController.HandleScreenCapture(); err != nil {
-			log.Printf("❌ Ошибка захвата экрана: %v", err)
-			return err
-		}
-
-	case models.MouseButtonTertiary:
-		// Средняя кнопка - переключение click-through
-		log.Println("🔄 Средний клик - переключаем режим click-through")
-		if err := s.ToggleClickThrough(); err != nil {
-			log.Printf("❌ Ошибка переключения click-through: %v", err)
-			return err
-		}
+	// Перемещаем окно
+	if err := s.windowAPI.MoveWindow(s.state.Hwnd, newX, newY); err != nil {
+		return fmt.Errorf("не удалось переместить окно: %v", err)
 	}
+
+	// Обновляем состояние
+	s.windowController.UpdateWindowPosition(newX, newY)
+
+	log.Printf("🏃 Окно перемещено %s: (%d, %d) -> (%d, %d)",
+		direction.String(), currentX, currentY, newX, newY)
 
 	return nil
 }
 
-// ProcessMouseMove обрабатывает движение мыши
-func (s *Service) ProcessMouseMove(event *models.MouseEvent) error {
-	currentState := s.windowController.GetWindowState()
-
-	if currentState.IsDragging && s.state.Hwnd != 0 {
-		// Вычисляем смещение
-		deltaX := int32(event.X - currentState.DragStartX)
-		deltaY := int32(event.Y - currentState.DragStartY)
-
-		// Новая позиция окна
-		newX := currentState.WindowStartX + deltaX
-		newY := currentState.WindowStartY + deltaY
-
-		// Перемещаем окно
-		if err := s.windowAPI.MoveWindow(s.state.Hwnd, newX, newY); err == nil {
-			s.windowController.UpdateWindowPosition(newX, newY)
-		}
-	}
-
-	return nil
-}
-
-// ProcessMouseUp обрабатывает отпускание кнопки мыши
-func (s *Service) ProcessMouseUp(event *models.MouseEvent) error {
-	currentState := s.windowController.GetWindowState()
-
-	if currentState.IsDragging {
-		log.Println("✅ Перетаскивание завершено")
-		s.windowController.UpdateDragState(false, 0, 0, 0, 0)
-	}
-
-	return nil
-}
-
-// startHotKeyMonitoring запускает мониторинг горячих клавиш
-func (s *Service) startHotKeyMonitoring() {
-	if s.hotKeyMonitoring {
+// startArrowKeyMonitoring запускает мониторинг клавиш стрелок
+func (s *Service) startArrowKeyMonitoring() {
+	if s.arrowKeyMonitoring {
 		return
 	}
 
-	s.hotKeyMonitoring = true
+	s.arrowKeyMonitoring = true
 	s.wg.Add(1)
 
 	go func() {
 		defer s.wg.Done()
-		defer func() { s.hotKeyMonitoring = false }()
+		defer func() { s.arrowKeyMonitoring = false }()
 
-		log.Println("🎧 Запущено прослушивание горячих клавиш Ctrl+Alt+F12...")
+		log.Println("⌨️ Запущено прослушивание клавиш Ctrl + стрелки...")
 
-		for s.hotKeyMonitoring {
+		var lastDirection models.ArrowDirection = 255 // Невалидное значение для инициализации
+		var lastPressed bool = false
+
+		for s.arrowKeyMonitoring {
 			select {
 			case <-s.shutdownChan:
 				return
 			default:
-				// Проверяем горячие клавиши каждые 100ms
-				time.Sleep(100 * time.Millisecond)
+				// Проверяем клавиши стрелок каждые 50ms для более отзывчивого управления
+				time.Sleep(50 * time.Millisecond)
 
-				if s.windowAPI.CheckHotKeyPressed() {
-					log.Println("🔥 Обнаружена комбинация Ctrl+Alt+F12!")
+				directionInt, pressed := s.windowAPI.CheckCtrlArrowPressed()
+				direction := models.ArrowDirection(directionInt)
 
-					// Отправляем сигнал в канал
+				if pressed && (!lastPressed || direction != lastDirection) {
+					log.Printf("⌨️ Обнаружена комбинация Ctrl + %s", direction.String())
+
+					// Создаем событие клавиатуры
+					keyEvent := &models.KeyboardEvent{
+						Type:      models.KeyboardArrowMove,
+						Direction: direction,
+						Time:      time.Now(),
+					}
+
+					// Отправляем событие в канал
 					select {
-					case s.hotKeyChan <- true:
+					case s.keyboardChan <- keyEvent:
 					default:
+						log.Println("⚠️ Канал событий клавиатуры переполнен")
 					}
 
-					// Ждем пока клавиши отпустят
-					for s.windowAPI.CheckHotKeyPressed() {
-						time.Sleep(50 * time.Millisecond)
-					}
+					lastDirection = direction
+				}
+
+				lastPressed = pressed
+
+				// Если клавиши отпущены, сбрасываем состояние
+				if !pressed {
+					lastDirection = 255
 				}
 			}
 		}
 
-		log.Println("🎧 Прослушивание горячих клавиш завершено")
+		log.Println("⌨️ Прослушивание клавиш стрелок завершено")
 	}()
 }
 
-// stopHotKeyMonitoring останавливает мониторинг горячих клавиш
-func (s *Service) stopHotKeyMonitoring() {
-	if !s.hotKeyMonitoring {
+// stopArrowKeyMonitoring останавливает мониторинг клавиш стрелок
+func (s *Service) stopArrowKeyMonitoring() {
+	if !s.arrowKeyMonitoring {
 		return
 	}
 
-	s.hotKeyMonitoring = false
+	s.arrowKeyMonitoring = false
 }
 
-// GetHotKeyChannel возвращает канал горячих клавиш
-func (s *Service) GetHotKeyChannel() <-chan bool {
-	return s.hotKeyChan
-}
-
-// GetEventChannel возвращает канал событий мыши
-func (s *Service) GetEventChannel() <-chan *models.MouseEvent {
-	return s.eventChan
+// GetKeyboardChannel возвращает канал событий клавиатуры
+func (s *Service) GetKeyboardChannel() <-chan *models.KeyboardEvent {
+	return s.keyboardChan
 }
 
 // GetState возвращает текущее состояние окна
@@ -296,7 +258,7 @@ func (s *Service) Shutdown() {
 	log.Println("🛑 Завершение работы сервиса окна...")
 
 	// Останавливаем мониторинг
-	s.stopHotKeyMonitoring()
+	s.stopArrowKeyMonitoring()
 
 	// Закрываем каналы
 	close(s.shutdownChan)

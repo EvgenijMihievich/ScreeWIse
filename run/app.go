@@ -16,10 +16,10 @@ import (
 	"fyne.io/fyne/v2/app"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/widget"
 
 	"testtask/config"
-	"testtask/internal/infrastructure/handlers"
 	"testtask/internal/infrastructure/logs"
 	"testtask/internal/models"
 	"testtask/internal/modules"
@@ -33,7 +33,6 @@ type App struct {
 	fyneApp          fyne.App
 	fyneWindow       fyne.Window
 	windowService    *window.Service
-	mouseHandler     *handlers.MouseHandler
 	appController    *modules.ApplicationController
 	windowController *modules.WindowController
 
@@ -139,14 +138,27 @@ func (a *App) initFyneApp() error {
 	a.fyneApp = app.New()
 	a.fyneApp.SetIcon(nil) // Можно добавить иконку
 
-	// Создаем окно с настройками из конфигурации
-	a.fyneWindow = a.fyneApp.NewWindow(a.config.Window.Title)
-	a.fyneWindow.Resize(fyne.NewSize(
-		float32(a.config.Window.Width),
-		float32(a.config.Window.Height),
-	))
+	// Проверяем, поддерживает ли драйвер desktop extension
+	if drv, ok := a.fyneApp.Driver().(desktop.Driver); ok {
+		// Создаем окно без рамки (splash window)
+		a.fyneWindow = drv.CreateSplashWindow()
+		a.fyneWindow.SetTitle(a.config.Window.Title)
+		a.fyneWindow.Resize(fyne.NewSize(
+			float32(a.config.Window.Width),
+			float32(a.config.Window.Height),
+		))
+	} else {
+		// Fallback для случаев, когда desktop extension недоступен
+		a.fyneWindow = a.fyneApp.NewWindow(a.config.Window.Title)
+		a.fyneWindow.Resize(fyne.NewSize(
+			float32(a.config.Window.Width),
+			float32(a.config.Window.Height),
+		))
+	}
+
 	// Убираем фиксированный размер, разрешаем изменение размеров
 	// a.fyneWindow.SetFixedSize(true)
+
 	a.fyneWindow.CenterOnScreen()
 
 	// Создаем прозрачный контент
@@ -163,60 +175,37 @@ func (a *App) setupWindowContent() error {
 	// Создаем адаптивный прозрачный фон
 	background := canvas.NewRectangle(color.RGBA{R: 0, G: 0, B: 0, A: 1}) // Почти прозрачный черный
 
-	// Создаем адаптивную видимую рамку для демонстрации области
-	border := canvas.NewRectangle(color.RGBA{R: 0, G: 255, B: 255, A: 80}) // Циан полупрозрачный
-	border.StrokeColor = color.RGBA{R: 255, G: 255, B: 0, A: 150}          // Желтая рамка
-	border.StrokeWidth = 2
-	border.FillColor = color.RGBA{R: 0, G: 0, B: 0, A: 30} // Почти прозрачная заливка
-
 	// Создаем информационную метку с инструкциями (адаптивная)
 	infoLabel := widget.NewRichTextFromMarkdown(`
 ## 🖼️ Transparent Screenshot Tool
 
 **Управление:**
-- **ЛКМ** - перетащить окно
 - **ПКМ** - захватить скриншот области + анализ GigaChat  
-- **СКМ** - переключить click-through режим
-- **Ctrl+Alt+F12** - выйти из click-through
+- **Ctrl + ↑↓←→** - перемещение окна стрелками
 
-**Статус:** Готов к работе
+**Статус:** Click-through режим активен (постоянно)
 💾 Скриншоты: ./screenshots/
 📄 Анализы: ./analysis/
 
 📏 **Размер окна изменяется!** Потяните за края.
 `)
 
-	// Создаем обработчик мыши (инициализируем после создания windowService)
-	a.mouseHandler = handlers.NewMouseHandler(nil) // Пока передаем nil
-
-	// Создаем адаптивный контейнер - обработчик мыши должен быть поверх всего
+	// Создаем адаптивный контейнер
 	content := container.NewBorder(
 		nil, nil, nil, nil, // Без границ
 		container.NewStack(
 			background,                     // Прозрачный фон на заднем плане (растягивается автоматически)
-			border,                         // Видимая рамка (растягивается автоматически)
 			container.NewCenter(infoLabel), // Информация по центру
 		),
 	)
 
-	// Добавляем обработчик мыши как overlay
-	contentWithMouse := container.NewStack(
-		content,
-		a.mouseHandler, // Обработчик событий поверх всего
-	)
-
-	a.fyneWindow.SetContent(contentWithMouse)
+	a.fyneWindow.SetContent(content)
 	return nil
 }
 
 // initWindowService инициализирует сервис окна
 func (a *App) initWindowService() error {
 	a.windowService = window.NewService(a.config, a.windowController)
-
-	// Подключаем windowService к mouseHandler
-	if a.mouseHandler != nil {
-		a.mouseHandler.SetWindowService(a.windowService)
-	}
 
 	// Устанавливаем windowService как провайдер координат для windowController
 	a.windowController.SetCoordinateProvider(a.windowService)
@@ -270,7 +259,8 @@ func (a *App) Run() error {
 
 	a.logger.Info("✅ Приложение запущено и готово к работе")
 	a.logger.Info("🎯 Для захвата скриншота нажмите правую кнопку мыши в области окна")
-	a.logger.Info("🔄 Для переключения режима click-through нажмите среднюю кнопку мыши")
+	a.logger.Info("⌨️ Для перемещения окна используйте Ctrl + стрелки (↑↓←→)")
+	a.logger.Info("🔓 Click-through режим активен постоянно")
 
 	// Запускаем главный цикл Fyne
 	a.fyneApp.Run()
@@ -280,83 +270,48 @@ func (a *App) Run() error {
 
 // startEventHandlers запускает обработчики событий
 func (a *App) startEventHandlers() {
-	// Обработчик событий мыши
+	// Обработчик событий клавиатуры (стрелки)
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
-		a.handleMouseEvents()
-	}()
-
-	// Обработчик горячих клавиш
-	a.wg.Add(1)
-	go func() {
-		defer a.wg.Done()
-		a.handleHotKeys()
+		a.handleKeyboardEvents()
 	}()
 
 	a.logger.Info("Обработчики событий запущены")
 }
 
-// handleMouseEvents обрабатывает события мыши
-func (a *App) handleMouseEvents() {
-	a.logger.Debug("Запущен обработчик событий мыши")
+// handleKeyboardEvents обрабатывает события клавиатуры (стрелки)
+func (a *App) handleKeyboardEvents() {
+	a.logger.Debug("Запущен обработчик событий клавиатуры")
 
-	eventChan := a.windowService.GetEventChannel()
+	keyboardChan := a.windowService.GetKeyboardChannel()
 
 	for {
 		select {
 		case <-a.ctx.Done():
-			a.logger.Debug("Обработчик событий мыши завершен")
+			a.logger.Debug("Обработчик событий клавиатуры завершен")
 			return
 
-		case event := <-eventChan:
+		case event := <-keyboardChan:
 			if event == nil {
 				continue
 			}
 
-			a.logger.Debug("Получено событие мыши: %s в позиции (%.1f, %.1f)",
-				event.Type.String(), event.X, event.Y)
+			a.logger.Debug("Получено событие клавиатуры: %s, направление: %s",
+				event.Type.String(), event.Direction.String())
 
 			switch event.Type {
-			case models.MouseDown:
-				if err := a.windowService.ProcessMouseDown(event); err != nil {
-					a.logger.Error("Ошибка обработки нажатия мыши: %v", err)
+			case models.KeyboardArrowMove:
+				if err := a.windowService.ProcessArrowMove(event.Direction); err != nil {
+					a.logger.Error("Ошибка обработки перемещения стрелками: %v", err)
 				}
 
-			case models.MouseMove:
-				if err := a.windowService.ProcessMouseMove(event); err != nil {
-					a.logger.Error("Ошибка обработки движения мыши: %v", err)
-				}
+			case models.KeyboardHotKey:
+				a.logger.Info("🔥 Обработка горячей клавиши")
+				// Здесь можно добавить обработку других горячих клавиш в будущем
 
-			case models.MouseUp:
-				if err := a.windowService.ProcessMouseUp(event); err != nil {
-					a.logger.Error("Ошибка обработки отпускания мыши: %v", err)
-				}
-			}
-		}
-	}
-}
-
-// handleHotKeys обрабатывает горячие клавиши
-func (a *App) handleHotKeys() {
-	a.logger.Debug("Запущен обработчик горячих клавиш")
-
-	hotKeyChan := a.windowService.GetHotKeyChannel()
-
-	for {
-		select {
-		case <-a.ctx.Done():
-			a.logger.Debug("Обработчик горячих клавиш завершен")
-			return
-
-		case triggered := <-hotKeyChan:
-			if triggered {
-				a.logger.Info("🔥 Обнаружена комбинация Ctrl+Alt+F12")
-
-				// Переключаем режим click-through
-				if err := a.windowService.ToggleClickThrough(); err != nil {
-					a.logger.Error("Ошибка переключения click-through: %v", err)
-				}
+			default:
+				a.logger.Warn("Неизвестный тип события клавиатуры: %s", event.Type.String())
 			}
 		}
 	}

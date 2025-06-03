@@ -106,6 +106,59 @@ const (
 	MouseButtonTertiary                     // Средняя кнопка (колесико)
 )
 
+// KeyboardEvent представляет событие клавиатуры
+type KeyboardEvent struct {
+	Type      KeyboardEventType `json:"type"`
+	Direction ArrowDirection    `json:"direction,omitempty"`
+	Time      time.Time         `json:"time"`
+}
+
+// KeyboardEventType тип события клавиатуры
+type KeyboardEventType int
+
+const (
+	KeyboardArrowMove KeyboardEventType = iota // Перемещение стрелками
+	KeyboardHotKey                             // Горячая клавиша
+)
+
+// String возвращает строковое представление типа события клавиатуры
+func (t KeyboardEventType) String() string {
+	switch t {
+	case KeyboardArrowMove:
+		return "ArrowMove"
+	case KeyboardHotKey:
+		return "HotKey"
+	default:
+		return "Unknown"
+	}
+}
+
+// ArrowDirection направление стрелки
+type ArrowDirection int
+
+const (
+	ArrowUp ArrowDirection = iota
+	ArrowDown
+	ArrowLeft
+	ArrowRight
+)
+
+// String возвращает строковое представление направления стрелки
+func (d ArrowDirection) String() string {
+	switch d {
+	case ArrowUp:
+		return "Вверх"
+	case ArrowDown:
+		return "Вниз"
+	case ArrowLeft:
+		return "Влево"
+	case ArrowRight:
+		return "Вправо"
+	default:
+		return "Неизвестно"
+	}
+}
+
 // NewWindowState создает новое состояние окна с значениями по умолчанию
 func NewWindowState() *WindowState {
 	return &WindowState{
